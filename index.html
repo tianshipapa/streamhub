@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="zh-CN">
   <head>
@@ -12,7 +11,7 @@
       if (typeof globalThis === 'undefined') { window.globalThis = window; }
     </script>
 
-    <!-- Polyfills for Android 4.4 / Chrome < 50 -->
+   <!-- Polyfills for Android 4.4 / Chrome < 50 -->
     <script src="/js/minified.js"></script>
     <script src="/js/fetch.min.js"></script>
     <script src="/js/abortcontroller-polyfill-only.js"></script>
@@ -86,8 +85,21 @@
         }
       }
     </style>
+    <script type="importmap">
+{
+  "imports": {
+    "react/": "https://esm.sh/react@^19.2.4/",
+    "react": "https://esm.sh/react@^19.2.4",
+    "react-dom/": "https://esm.sh/react-dom@^19.2.4/",
+    "vite": "https://esm.sh/vite@^7.3.1",
+    "@vitejs/plugin-react": "https://esm.sh/@vitejs/plugin-react@^5.1.4",
+    "url": "https://esm.sh/url@^0.11.4",
+    "@vitejs/plugin-legacy": "https://esm.sh/@vitejs/plugin-legacy@^7.2.1"
+  }
+}
+</script>
     <link rel="stylesheet" href="/index.css">
-</head>
+  </head>
   <body class="bg-gray-50 dark:bg-slate-900 text-gray-900 dark:text-gray-100 antialiased min-h-screen transition-colors duration-300">
     <div id="root"></div>
     <script type="module" src="/index.tsx"></script>
