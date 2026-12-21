@@ -71,6 +71,19 @@ const resolveAssetUrl = (path: string): string => {
     try { return new URL(path, document.baseURI).href; } catch (e) { return path; }
 };
 
+// 检测当前环境是否支持原生 Fullscreen API（Android WebView 需要原生壳实现 onShowCustomView/onHideCustomView）
+const isNativeFullscreenSupported = (): boolean => {
+    try {
+        const doc: any = document;
+        const enabled = doc.fullscreenEnabled || doc.webkitFullscreenEnabled || doc.mozFullScreenEnabled || doc.msFullscreenEnabled;
+        if (enabled) return true;
+        const video: any = document.createElement('video');
+        return Boolean(video.webkitSupportsFullscreen);
+    } catch (e) {
+        return false;
+    }
+};
+
 const waitForGlobal = async (key: 'Artplayer' | 'Hls', timeout = 10000): Promise<boolean> => {
     if (window[key]) return true;
     const start = Date.now();
@@ -614,8 +627,14 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
   };
 
   const handleToggleFullscreen = () => {
-      if(!artRef.current) return;
-      artRef.current.fullscreen = !artRef.current.fullscreen;
+      const art = artRef.current;
+      if (!art) return;
+      // 原生 Fullscreen API 不可用时（部分 Android WebView/H5 壳）退化为网页全屏，避免弹出“不支持全屏”
+      if (isNativeFullscreenSupported()) {
+          art.fullscreen = !art.fullscreen;
+      } else {
+          art.fullscreenWeb = !art.fullscreenWeb;
+      }
   };
   
   const cycleUpscale = () => {
@@ -1009,7 +1028,7 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
           screenshot: false,
           playbackRate: true,
           aspectRatio: true,
-          fullscreen: true,
+          fullscreen: isNativeFullscreenSupported(),
           fullscreenWeb: true,
           miniProgressBar: true,
           mutex: true,
@@ -1524,6 +1543,18 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
         .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
         .custom-scrollbar::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 4px; }
         .dark .custom-scrollbar::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); }
+
+        /* 网页全屏兜底：旧版 Android WebView 不支持 inset 简写，改用 top/left/right/bottom 铺满视口 */
+        .art-fullscreen-web {
+            position: fixed !important;
+            top: 0 !important;
+            left: 0 !important;
+            right: 0 !important;
+            bottom: 0 !important;
+            width: 100% !important;
+            height: 100% !important;
+            z-index: 9999 !important;
+        }
         
         .art-control-volume { display: none !important; }
 
