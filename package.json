@@ -14,7 +14,7 @@
     "android:release": "npm run build:android-web && gradle -p android-native assembleRelease",
     "preview": "vite preview",
     "electron:dev": "concurrently -k \"cross-env BROWSER=none npm run dev\" \"wait-on http://localhost:5173 && electron .\"",
-    "electron:build": "npm run build && electron-builder"
+    "electron:build": "npm run build && electron-builder --publish never"
   },
   "dependencies": {
     "react": "^18.2.0",

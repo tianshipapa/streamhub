@@ -77,7 +77,7 @@ npm run build:single  # 单文件内联版，输出 dist/index.html（可 file:/
 
 ### 打包 Android 4.x 版本（原生 WebView 壳，minSdk 19）
 
-需要 JDK 11、Android SDK（platform 33 / build-tools 33.0.2）和 Gradle 7.5+（CI 使用 7.5.1）：
+需要 JDK 17（Android SDK 命令行工具要求）、Android SDK（platform 33 / build-tools 33.0.2）和 Gradle 7.5+（CI 使用 7.5.1）：
 
 ```bash
 npm run build:android-web
