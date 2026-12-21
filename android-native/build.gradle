@@ -1,0 +1,17 @@
+// 原生 WebView 壳工程：用于 CI / 本地离线构建可安装的 Android 4.x (minSdk 19) APK
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:7.4.2'
+    }
+}
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}

@@ -10,6 +10,8 @@
     "build": "npx vite build",
     "build:single": "npx vite build && node build-inline.mjs",
     "build:android": "npx vite build --outDir android --emptyOutDir=false",
+    "build:android-web": "npx vite build --outDir android-native/app/src/main/assets/www --emptyOutDir=true && node scripts/transpile-android-assets.mjs android-native/app/src/main/assets/www",
+    "android:release": "npm run build:android-web && gradle -p android-native assembleRelease",
     "preview": "vite preview",
     "electron:dev": "concurrently -k \"cross-env BROWSER=none npm run dev\" \"wait-on http://localhost:5173 && electron .\"",
     "electron:build": "npm run build && electron-builder"

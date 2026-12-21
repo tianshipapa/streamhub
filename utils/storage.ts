@@ -11,6 +11,7 @@ const ACCELERATION_URL_KEY = 'streamhub_acceleration_url';
 const ACCELERATION_ENABLED_KEY = 'streamhub_acceleration_enabled';
 const DOUBAN_PROXY_KEY = 'streamhub_douban_proxy_url';
 const SKIP_CONFIG_PREFIX = 'streamhub_skip_config_';
+export const PRELOAD_NEXT_ENABLED_KEY = 'streamhub_preload_next_enabled';
 const MAX_HISTORY_ITEMS = 50;
 
 export const DEFAULT_DOUBAN_PROXY = 'https://cfkua.wokaotianshi.eu.org/';
@@ -197,7 +198,20 @@ export const getDoubanProxyUrl = (): string => {
 };
 
 export const setDoubanProxyUrl = (url: string): void => {
-  localStorage.setItem(DOUBAN_PROXY_KEY, url);
+    localStorage.setItem(DOUBAN_PROXY_KEY, url);
+};
+
+// --- 预开下一集（后台预加载后3集，每集约30秒） ---
+export const getPreloadNextEnabled = (): boolean => {
+    try {
+        return localStorage.getItem(PRELOAD_NEXT_ENABLED_KEY) === 'true';
+    } catch (e) { return false; }
+};
+
+export const setPreloadNextEnabled = (enabled: boolean): void => {
+    try {
+        localStorage.setItem(PRELOAD_NEXT_ENABLED_KEY, String(enabled));
+    } catch (e) {}
 };
 
 // --- Skip Config Management ---
@@ -330,9 +344,10 @@ export const exportFullBackup = () => {
         },
         acceleration: getAccelerationConfig(),
         doubanProxy: getDoubanProxyUrl(),
+        preloadNextEnabled: getPreloadNextEnabled(),
         skipConfigs: skipConfigs,
         lastSource: getLastUsedSourceApi(),
-        version: '1.2'
+        version: '1.3'
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -357,6 +372,9 @@ export const importFullBackup = (backup: any) => {
             localStorage.setItem(ACCELERATION_ENABLED_KEY, String(backup.acceleration.enabled));
         }
         if (backup.doubanProxy) localStorage.setItem(DOUBAN_PROXY_KEY, backup.doubanProxy);
+        if (typeof backup.preloadNextEnabled === 'boolean') {
+            localStorage.setItem(PRELOAD_NEXT_ENABLED_KEY, String(backup.preloadNextEnabled));
+        }
         if (backup.skipConfigs) {
           Object.entries(backup.skipConfigs).forEach(([k, v]) => {
             localStorage.setItem(k, JSON.stringify(v));
