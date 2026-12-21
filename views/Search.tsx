@@ -17,11 +17,14 @@ const Search: React.FC<SearchProps> = ({
     onStateUpdate
 }) => {
   const abortControllerRef = useRef<AbortController | null>(null);
+  const searchRunIdRef = useRef(0);
 
   // 本地筛选排序状态
   const [yearFilter, setYearFilter] = useState<string>('all');
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc'); // default: year descending
   const [showYearMenu, setShowYearMenu] = useState(false);
+  // 聚合搜索进度（已完成的源 / 总源数），用于边搜索边提示
+  const [searchProgress, setSearchProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
 
   // 恢复滚动位置
   useLayoutEffect(() => {
@@ -37,7 +40,7 @@ const Search: React.FC<SearchProps> = ({
       return sources.length > 0 && sources.every(s => savedState.selectedSourceApis.has(s.api));
   }, [sources, savedState.selectedSourceApis]);
 
-  // 搜索主逻辑
+  // 搜索主逻辑（增量聚合：每个源返回后立即合并并显示）
   useEffect(() => {
     if (!query) return;
     if (query === savedState.query && savedState.hasSearched && !savedState.loading) return;
@@ -48,53 +51,32 @@ const Search: React.FC<SearchProps> = ({
       }
       abortControllerRef.current = new AbortController();
       const signal = abortControllerRef.current.signal;
-
-      onStateUpdate({ loading: true, query: query });
+      const runId = ++searchRunIdRef.current;
 
       const targetApis = savedState.isAggregate 
         ? Array.from(savedState.selectedSourceApis)
         : [currentSource.api];
 
-      if (targetApis.length === 0) {
+      const targetSources = sources.filter(s => targetApis.includes(s.api));
+
+      setSearchProgress({ done: 0, total: targetSources.length });
+      onStateUpdate({ loading: true, query: query, results: [], hasSearched: false });
+
+      if (targetSources.length === 0) {
           onStateUpdate({ loading: false, results: [], hasSearched: true });
           return;
       }
 
-      try {
-        const searchTasks = sources
-            .filter(s => targetApis.includes(s.api))
-            .map(async (source) => {
-                try {
-                    const data = await searchVideos(source.api, query, signal);
-                    return (data || []).filter(m => m && m.title).map(m => ({
-                        ...m,
-                        sourceApi: source.api,
-                        sourceName: source.name
-                    }));
-                } catch (e: any) {
-                    if (e.name === 'AbortError') throw e;
-                    return [];
-                }
-            });
+      // 核心聚合逻辑：按照 Title 聚合，并收集所有源；随每个源返回实时合并
+      const resultGroup = new Map<string, Movie>();
+      let doneCount = 0;
 
-        const taskResults = await Promise.allSettled(searchTasks);
-        if (signal.aborted) return;
-
-        const flatResults: Movie[] = [];
-        taskResults.forEach(result => {
-            if (result.status === 'fulfilled') {
-                flatResults.push(...result.value);
-            }
-        });
-
-        // 核心聚合逻辑：按照 (Title + Year) 聚合，并收集所有源
-        const resultGroup = new Map<string, Movie>();
-        flatResults.forEach(item => {
+      const mergeIntoGroup = (items: Movie[]) => {
+        items.forEach(item => {
             const titleKey = (item.title || '').trim().toLowerCase();
-            const fullKey = titleKey; 
-            
-            if (resultGroup.has(fullKey)) {
-                const existing = resultGroup.get(fullKey)!;
+            if (!titleKey) return;
+            if (resultGroup.has(titleKey)) {
+                const existing = resultGroup.get(titleKey)!;
                 if (!existing.availableSources) {
                     existing.availableSources = [{ api: existing.sourceApi!, name: existing.sourceName!, vodId: existing.id }];
                 }
@@ -107,17 +89,51 @@ const Search: React.FC<SearchProps> = ({
                 if ((!existing.image || existing.image.length < 10) && item.image) existing.image = item.image;
             } else {
                 item.availableSources = [{ api: item.sourceApi!, name: item.sourceName!, vodId: item.id }];
-                resultGroup.set(fullKey, item);
+                resultGroup.set(titleKey, item);
             }
         });
-        
+      };
+
+      const isStale = () => signal.aborted || runId !== searchRunIdRef.current;
+
+      const searchOne = async (source: any) => {
+          try {
+              const data = await searchVideos(source.api, query, signal);
+              if (isStale()) return;
+              const cleaned = (data || []).filter(m => m && m.title).map(m => ({
+                  ...m,
+                  sourceApi: source.api,
+                  sourceName: source.name
+              }));
+              if (cleaned.length > 0) mergeIntoGroup(cleaned);
+          } catch (e: any) {
+              if (isStale() || e?.name === 'AbortError') return;
+          }
+          if (isStale()) return;
+          doneCount++;
+          const snapshot = Array.from(resultGroup.values());
+          setSearchProgress({ done: doneCount, total: targetSources.length });
+          // 边搜索边显示：先到先展示，尚未完成的源继续在后台补充
+          onStateUpdate({
+              results: snapshot,
+              loading: true,
+              hasSearched: doneCount >= targetSources.length
+          });
+      };
+
+      try {
+        const tasks = targetSources.map(searchOne);
+        await Promise.allSettled(tasks);
+        if (isStale()) return;
+
+        setSearchProgress({ done: targetSources.length, total: targetSources.length });
         onStateUpdate({ 
             results: Array.from(resultGroup.values()), 
             loading: false, 
             hasSearched: true 
         });
       } catch (error: any) {
-        if (error.name !== 'AbortError') {
+        if (error?.name !== 'AbortError') {
           console.error("Search error:", error);
           onStateUpdate({ loading: false, hasSearched: true });
         }
@@ -128,6 +144,7 @@ const Search: React.FC<SearchProps> = ({
     return () => {
         clearTimeout(timer);
         if (abortControllerRef.current) abortControllerRef.current.abort();
+        searchRunIdRef.current++;
     };
   }, [query, currentSource.api, savedState.isAggregate, savedState.selectedSourceApis]);
 
@@ -238,7 +255,7 @@ const Search: React.FC<SearchProps> = ({
         </div>
         
         {/* 筛选与排序工具栏 */}
-        {savedState.hasSearched && !savedState.loading && savedState.results.length > 0 && (
+        {savedState.results.length > 0 && (savedState.hasSearched || savedState.loading) && (
              <div className="flex flex-wrap items-center space-x-6 py-2">
                  {/* 来源筛选 (如果开启了聚合) */}
                  <div className="relative group">
@@ -326,7 +343,7 @@ const Search: React.FC<SearchProps> = ({
       </section>
 
       <section className="min-h-[60vh]">
-         {savedState.loading ? (
+         {savedState.loading && savedState.results.length === 0 ? (
              <div className="flex flex-col justify-center items-center py-32 space-y-6">
                 <div className="relative">
                     <div className="animate-spin rounded-full h-16 w-16 border-4 border-blue-500/20 border-t-blue-500 shadow-inner"></div>
@@ -336,21 +353,33 @@ const Search: React.FC<SearchProps> = ({
                 </div>
                 <div className="text-center space-y-2">
                     <p className="text-lg font-bold text-gray-900 dark:text-white">采集引擎工作中...</p>
-                    <p className="text-xs text-gray-500 dark:text-gray-400 italic">正在从 {savedState.isAggregate ? (savedState.selectedSourceApis.size || sources.length) : '1'} 个线路采集数据，请稍后...</p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400 italic">
+                        正在从 {savedState.isAggregate ? (searchProgress.total || savedState.selectedSourceApis.size || sources.length) : '1'} 个线路采集数据
+                        {searchProgress.total > 0 ? `（已完成 ${searchProgress.done}/${searchProgress.total}）` : ''}，结果将实时显示...
+                    </p>
                 </div>
              </div>
          ) : (
             <>
+                {savedState.loading && (
+                    <div className="mb-5 flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800/40 animate-fadeIn">
+                        <div className="flex items-center space-x-2 text-xs font-bold text-blue-600 dark:text-blue-400">
+                            <div className="animate-spin rounded-full h-4 w-4 border-2 border-blue-500/30 border-t-blue-500"></div>
+                            <span>正在聚合搜索，结果实时更新中...（已完成 {searchProgress.done}/{searchProgress.total} 个源）</span>
+                        </div>
+                        <span className="text-[11px] text-blue-500/80 hidden sm:inline">已发现 {savedState.results.length} 条</span>
+                    </div>
+                )}
                 {/* 恢复为 Grid 布局 */}
                 <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-6">
                     {displayMovies.map((movie, index) => (
-                        <div key={`${movie.sourceApi}-${movie.id}-${index}`}>
+                        <div key={`${movie.sourceApi}-${movie.id}`}>
                             <MovieCard movie={movie} viewType="SEARCH" onClick={handleMovieClick} />
                         </div>
                     ))}
                 </div>
                 
-                {displayMovies.length === 0 && savedState.hasSearched && (
+                {displayMovies.length === 0 && savedState.hasSearched && !savedState.loading && (
                     <div className="flex flex-col items-center justify-center py-32 text-center">
                         <div className="w-24 h-24 bg-gray-100 dark:bg-slate-800 rounded-full flex items-center justify-center mb-6 border border-gray-200 dark:border-gray-700">
                             <Icon name="search_off" className="text-5xl text-gray-300" />

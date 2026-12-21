@@ -1,0 +1,47 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'com.streamhub.vision'
+    compileSdk 33
+    buildToolsVersion '33.0.2'
+
+    defaultConfig {
+        applicationId "com.streamhub.vision"
+        minSdk 19          // Android 4.4 (4.x 系列具备 Chromium WebView 的起点)
+        targetSdk 33
+        versionCode 100
+        versionName "1.0.0"
+    }
+
+    signingConfigs {
+        release {
+            def ksPath = System.getenv("KEYSTORE_FILE") ?: "streamhub-release.jks"
+            storeFile file(ksPath)
+            storePassword System.getenv("KEYSTORE_PASSWORD") ?: "streamhub123456"
+            keyAlias System.getenv("KEY_ALIAS") ?: "streamhub"
+            keyPassword System.getenv("KEY_PASSWORD") ?: "streamhub123456"
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.release
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}

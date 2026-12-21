@@ -22,6 +22,8 @@ import {
   setAccelerationConfig,
   getDoubanProxyUrl,
   setDoubanProxyUrl,
+  getPreloadNextEnabled,
+  setPreloadNextEnabled,
   DEFAULT_DOUBAN_PROXY
 } from '../utils/storage';
 
@@ -108,6 +110,9 @@ const Home: React.FC<ExtendedHomeProps> = ({
 
   // 豆瓣代理配置状态
   const [doubanProxyInput, setDoubanProxyInput] = useState(() => getDoubanProxyUrl());
+
+  // 预开下一集（后台预加载后3集，每集约30秒）
+  const [preloadNext, setPreloadNext] = useState(() => getPreloadNextEnabled());
 
   // 导入导出相关的状态
   const sourceFileRef = useRef<HTMLInputElement>(null);
@@ -332,6 +337,14 @@ const Home: React.FC<ExtendedHomeProps> = ({
       setDoubanProxyUrl(val);
       setDoubanProxyInput(val);
       alert('豆瓣图片代理已更新');
+  };
+
+  // --- 预开下一集开关 ---
+  const togglePreloadNext = () => {
+      const next = !preloadNext;
+      setPreloadNext(next);
+      setPreloadNextEnabled(next);
+      alert(next ? '已开启预开下一集：播放时将在后台预加载后3集（每集约30秒）' : '已关闭预开下一集');
   };
 
   const resetDoubanProxy = () => {
@@ -841,6 +854,30 @@ const Home: React.FC<ExtendedHomeProps> = ({
                                 <button onClick={resetDoubanProxy} className="text-[10px] text-blue-500 hover:underline">恢复默认</button>
                             </div>
                         </div>
+                    </div>
+                </div>
+
+                {/* 预开下一集 */}
+                <div className="bg-white dark:bg-slate-800 rounded-2xl p-6 border border-gray-200 dark:border-gray-700 shadow-sm md:col-span-2">
+                    <h3 className="font-bold dark:text-white mb-4 flex items-center space-x-2"><Icon name="skip_next" className="text-teal-500" /><span>预开下一集（无感切集）</span></h3>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="space-y-1">
+                            <div className="flex items-center space-x-3">
+                                <div
+                                    onClick={togglePreloadNext}
+                                    className={`w-10 h-6 rounded-full p-1 cursor-pointer transition-colors flex-shrink-0 ${preloadNext ? 'bg-teal-500' : 'bg-gray-300 dark:bg-slate-600'}`}
+                                >
+                                    <div className={`bg-white w-4 h-4 rounded-full shadow-sm transform transition-transform ${preloadNext ? 'translate-x-4' : ''}`}></div>
+                                </div>
+                                <span className="text-sm font-bold text-gray-700 dark:text-gray-300">{preloadNext ? '已开启' : '已关闭'}</span>
+                            </div>
+                            <p className="text-[11px] text-gray-400 leading-relaxed pt-1">
+                                开启后，播放时会在后台同时打开后 3 集播放器，每集预先缓冲约 30 秒；点击“下一集”或自动连播时可直接命中已缓冲画面，实现无感切集。关闭后不占用额外流量与内存。
+                            </p>
+                        </div>
+                        <span className={`self-start sm:self-center px-3 py-1 rounded-full text-[10px] font-bold flex-shrink-0 ${preloadNext ? 'bg-teal-50 dark:bg-teal-900/20 text-teal-600 dark:text-teal-400' : 'bg-gray-100 dark:bg-slate-700 text-gray-500'}`}>
+                            {preloadNext ? '后台预加载中' : '节省流量'}
+                        </span>
                     </div>
                 </div>
 

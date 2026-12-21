@@ -3,7 +3,7 @@ import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { ViewState, Movie, PlayerProps, Source } from '../types';
 import { Icon } from '../components/Icon';
 import { fetchVideoDetails, parsePlayUrl, searchVideos } from '../utils/api';
-import { getMovieProgress, updateHistoryProgress, addToHistory, isFavorite, toggleFavorite, getAccelerationConfig, getSkipConfig, setSkipConfig, SkipConfig } from '../utils/storage';
+import { getMovieProgress, updateHistoryProgress, addToHistory, isFavorite, toggleFavorite, getAccelerationConfig, getSkipConfig, setSkipConfig, getPreloadNextEnabled, PRELOAD_NEXT_ENABLED_KEY, SkipConfig } from '../utils/storage';
 
 declare global {
   interface Window {
@@ -33,19 +33,55 @@ const HLS_CONFIG = {
 
 const EPISODES_PER_SECTION = 20;
 
+// 预开下一集：后台同时预加载后 3 集，每集缓冲约 30 秒
+const PRELOAD_EPISODE_COUNT = 3;
+const PRELOAD_BUFFER_SECONDS = 30;
+const PLAYER_SLOT_COUNT = PRELOAD_EPISODE_COUNT + 1;
+const PRELOAD_HLS_CONFIG = {
+    ...HLS_CONFIG,
+    maxBufferLength: PRELOAD_BUFFER_SECONDS,
+    maxMaxBufferLength: PRELOAD_BUFFER_SECONDS + 5,
+    backBufferLength: 5,
+    startBufferLength: PRELOAD_BUFFER_SECONDS,
+};
+
 const loadScript = (src: string): Promise<void> => {
     return new Promise((resolve, reject) => {
-        if (document.querySelector(`script[src="${src}"]`)) {
-            resolve();
+        const existing = document.querySelector(`script[src="${src}"]`) as HTMLScriptElement | null;
+        if (existing) {
+            if (existing.dataset.loaded === 'true' || (existing as any).readyState === 'loaded') {
+                resolve();
+                return;
+            }
+            existing.addEventListener('load', () => resolve(), { once: true });
+            existing.addEventListener('error', () => reject(new Error(`Failed to load ${src}`)), { once: true });
             return;
         }
         const script = document.createElement('script');
         script.src = src;
         script.async = true;
-        script.onload = () => resolve();
+        script.onload = () => { script.dataset.loaded = 'true'; resolve(); };
         script.onerror = () => reject(new Error(`Failed to load ${src}`));
         document.head.appendChild(script);
     });
+};
+
+// 兼容 file://（Android WebView / 本地双击）与 http(s) 部署的资源地址
+const resolveAssetUrl = (path: string): string => {
+    try { return new URL(path, document.baseURI).href; } catch (e) { return path; }
+};
+
+// 检测当前环境是否支持原生 Fullscreen API（Android WebView 需要原生壳实现 onShowCustomView/onHideCustomView）
+const isNativeFullscreenSupported = (): boolean => {
+    try {
+        const doc: any = document;
+        const enabled = doc.fullscreenEnabled || doc.webkitFullscreenEnabled || doc.mozFullScreenEnabled || doc.msFullscreenEnabled;
+        if (enabled) return true;
+        const video: any = document.createElement('video');
+        return Boolean(video.webkitSupportsFullscreen);
+    } catch (e) {
+        return false;
+    }
 };
 
 const waitForGlobal = async (key: 'Artplayer' | 'Hls', timeout = 10000): Promise<boolean> => {
@@ -190,6 +226,16 @@ interface AltSourceStatus {
     movie?: Movie;
 }
 
+// 播放器槽位：1 个活动播放器 + 3 个后台预加载播放器
+interface PlayerSlot {
+    containerIdx: number;
+    url: string;
+    art: any;
+    layerEl: HTMLElement | null;
+    blobUrl: string | null;
+    preload: boolean;
+}
+
 const ControlButton: React.FC<{ 
     icon: string; 
     text: string; 
@@ -236,11 +282,31 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
   const [castSearching, setCastSearching] = useState(false);
   const [showWVCInstallModal, setShowWVCInstallModal] = useState(false);
 
-  const containerRef = useRef<HTMLDivElement>(null);
+  // 预开下一集开关（读取本地设置，支持其他标签页修改后通过 storage 事件同步）
+  const [preloadEnabled, setPreloadEnabled] = useState(() => getPreloadNextEnabled());
+  const preloadEnabledRef = useRef(preloadEnabled);
+  useEffect(() => { preloadEnabledRef.current = preloadEnabled; }, [preloadEnabled]);
+  useEffect(() => {
+      const onStorage = (e: StorageEvent) => {
+          if (e.key === PRELOAD_NEXT_ENABLED_KEY || e.key === null) setPreloadEnabled(getPreloadNextEnabled());
+      };
+      window.addEventListener('storage', onStorage);
+      return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  // 播放器容器池（固定 4 个：活动 1 个 + 后台预加载 3 个）
+  const containerRefs = useRef<(HTMLDivElement | null)[]>(new Array(PLAYER_SLOT_COUNT).fill(null));
+  const slotsRef = useRef<Record<number, PlayerSlot>>({});
+  const activeContainerIdxRef = useRef(0);
+  const [activeContainerIdx, setActiveContainerIdx] = useState(0);
+  const activeLoadedUrlRef = useRef('');
+  const pendingPreloadRef = useRef<Record<number, string>>({});
+  const preloadGenerationRef = useRef(0);
+  const loadDetailsRunningRef = useRef(false);
+  
   const artRef = useRef<any>(null);
   const historyTimeRef = useRef<number>(0);
   const hasAppliedHistorySeek = useRef<boolean>(false);
-  const blobUrlRef = useRef<string | null>(null);
   const isFullscreenRef = useRef<boolean>(false);
   const isWebFullscreenRef = useRef<boolean>(false);
   const playbackRateRef = useRef<number>(1);
@@ -316,7 +382,14 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
   useEffect(() => {
     const loadDetails = async () => {
       if (!currentSource.api) return;
+      loadDetailsRunningRef.current = true;
       setLoading(true);
+      // 详情重载会重挂载播放器容器：先销毁旧槽位，避免实例挂在已卸载的 DOM 上
+      destroyAllSlots();
+      activeContainerIdxRef.current = 0;
+      setActiveContainerIdx(0);
+      setPlayList([]);
+      setCurrentUrl('');
       hasAppliedHistorySeek.current = false; 
       setIsFavorited(isFavorite(movieId));
       skipConfigRef.current = getSkipConfig(movieId);
@@ -345,6 +418,7 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
             setCurrentUrl(parsedEpisodes[0].url);
         }
       }
+      loadDetailsRunningRef.current = false;
       setLoading(false);
     };
     if (movieId) loadDetails();
@@ -463,6 +537,18 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
     const currentIndex = list.findIndex(ep => ep.url === current);
     if (currentIndex !== -1 && currentIndex < list.length - 1) {
         const nextEp = list[currentIndex + 1];
+        const preloaded = !!preloadEnabledRef.current && Object.keys(slotsRef.current).some(k => {
+            const s = slotsRef.current[Number(k)];
+            return s && s.preload && s.url === nextEp.url;
+        });
+        if (preloaded) {
+            // 命中后台已预加载的下一集：立即切换，无需等待
+            safeShowNotice(`无缝切换: ${nextEp.name}`);
+            historyTimeRef.current = 0;
+            hasAppliedHistorySeek.current = true;
+            setCurrentUrl(nextEp.url);
+            return;
+        }
         safeShowNotice(`即将播放: ${nextEp.name}`);
         setTimeout(() => { 
             historyTimeRef.current = 0; 
@@ -541,8 +627,14 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
   };
 
   const handleToggleFullscreen = () => {
-      if(!artRef.current) return;
-      artRef.current.fullscreen = !artRef.current.fullscreen;
+      const art = artRef.current;
+      if (!art) return;
+      // 原生 Fullscreen API 不可用时（部分 Android WebView/H5 壳）退化为网页全屏，避免弹出“不支持全屏”
+      if (isNativeFullscreenSupported()) {
+          art.fullscreen = !art.fullscreen;
+      } else {
+          art.fullscreenWeb = !art.fullscreenWeb;
+      }
   };
   
   const cycleUpscale = () => {
@@ -889,14 +981,388 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
     return () => window.removeEventListener('keydown', handleGlobalKeyDown, true);
   }, []);
 
+  // ---------- 播放器实例与预加载槽位管理 ----------
+  const destroySlot = (idx: number) => {
+      const slot = slotsRef.current[idx];
+      if (!slot) return;
+      try { slot.art?.pause?.(); } catch (e) {}
+      try { slot.art?.destroy?.(false); } catch (e) {}
+      if (slot.blobUrl) {
+          try { URL.revokeObjectURL(slot.blobUrl); } catch (e) {}
+      }
+      delete slotsRef.current[idx];
+      if (artRef.current === slot.art) artRef.current = null;
+      if (episodeLayerRef.current === slot.layerEl) episodeLayerRef.current = null;
+  };
+
+  const destroyAllSlots = () => {
+      preloadGenerationRef.current++;
+      pendingPreloadRef.current = {};
+      Object.keys(slotsRef.current).forEach(k => destroySlot(Number(k)));
+      slotsRef.current = {};
+      artRef.current = null;
+      episodeLayerRef.current = null;
+      activeLoadedUrlRef.current = '';
+      activeContainerIdxRef.current = 0;
+  };
+
+  const createArtInstance = (container: HTMLDivElement, url: string, isPreload: boolean) => {
+      const ArtplayerConstructor = (window as any).Artplayer;
+      const holder: { art: any; layerEl: HTMLElement | null; flags: { preload: boolean } } = {
+          art: null,
+          layerEl: null,
+          flags: { preload: isPreload }
+      };
+      const art = new ArtplayerConstructor({
+          container,
+          url,
+          type: 'm3u8',
+          volume: 0.7,
+          muted: isPreload,
+          poster: details?.image, 
+          autoplay: false,
+          theme: '#2196F3',
+          lang: 'zh-cn',
+          lock: true,
+          fastForward: true,
+          screenshot: false,
+          playbackRate: true,
+          aspectRatio: true,
+          fullscreen: isNativeFullscreenSupported(),
+          fullscreenWeb: true,
+          miniProgressBar: true,
+          mutex: true,
+          backdrop: true,
+          playsInline: true,
+          autoSize: false,
+          autoMini: false,
+          setting: true,
+          pip: false,
+          airplay: false,
+          icons: {
+              loading: `<div class="art-buffering-animation"><div class="ring-glow"></div><div class="ring-outer"></div><div class="ring-inner"></div><div class="icon-center"><i class="material-icons-round" style="font-size: 26px; color: #3b82f6;">smart_display</i></div></div>`,
+          },
+          customType: {
+              m3u8: function (video: HTMLVideoElement, mediaUrl: string, artInstance: any) {
+                  const preloadMode = holder.flags.preload;
+                  if (window.Hls && window.Hls.isSupported()) {
+                      const hls = new window.Hls(preloadMode ? PRELOAD_HLS_CONFIG : HLS_CONFIG);
+                      hls.loadSource(mediaUrl);
+                      hls.attachMedia(video);
+                      artInstance.hls = hls;
+                      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+                          if (!holder.flags.preload || artRef.current === artInstance) {
+                              if (playbackRateRef.current !== 1) artInstance.playbackRate = playbackRateRef.current;
+                              artInstance.play().catch(() => {});
+                          }
+                      });
+                      if (preloadMode) {
+                          // 预加载实例：缓冲达到约 30 秒后停止继续下载，避免浪费流量
+                          hls.on(window.Hls.Events.FRAG_BUFFERED, () => {
+                              try {
+                                  if (!holder.flags.preload) return;
+                                  const buffered = artInstance.video && artInstance.video.buffered;
+                                  if (buffered && buffered.length > 0 && buffered.end(buffered.length - 1) >= PRELOAD_BUFFER_SECONDS - 0.5) {
+                                      hls.stopLoad();
+                                      artInstance.__preloadStopped = true;
+                                  }
+                              } catch (e) {}
+                          });
+                      }
+                  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+                      video.src = mediaUrl;
+                  }
+              }
+          },
+          layers: [
+              {
+                  name: 'episode-layer',
+                  html: generateEpisodeLayerHtml(playListRef.current, currentUrlRef.current, currentSectionIndex),
+                  class: 'art-ep-layer-box',
+                  style: {
+                      display: 'none',
+                      position: 'absolute',
+                      top: '0',
+                      right: '0',
+                      bottom: '60px', 
+                      width: '300px',
+                      maxWidth: '80%',
+                      backgroundColor: 'rgba(20, 20, 20, 0.95)',
+                      backdropFilter: 'blur(10px)',
+                      zIndex: 200, 
+                      flexDirection: 'column',
+                      padding: '20px',
+                      overflow: 'hidden',
+                      transform: 'translateX(0)',
+                      borderLeft: '1px solid rgba(255,255,255,0.1)'
+                  },
+                  mounted: function($el: HTMLElement) {
+                      holder.layerEl = $el;
+                      if (artRef.current === holder.art) episodeLayerRef.current = $el;
+                      $el.addEventListener('click', (e) => {
+                          const target = e.target as HTMLElement;
+                          const item = target.closest('.art-ep-item');
+                          const tab = target.closest('.art-ep-tab');
+                          if (target === $el) {
+                               $el.style.display = 'none';
+                               return;
+                          }
+                          if (tab) {
+                              const idx = Number((tab as HTMLElement).dataset.index);
+                              if (!isNaN(idx)) setCurrentSectionIndex(idx);
+                              return;
+                          }
+                          if (item) {
+                               const url = (item as HTMLElement).dataset.url;
+                               if (url && url !== currentUrlRef.current) {
+                                    historyTimeRef.current = 0;
+                                    hasAppliedHistorySeek.current = true;
+                                    setCurrentUrl(url);
+                                    $el.style.display = 'none';
+                               }
+                          }
+                      });
+                  }
+              }
+          ],
+          controls: [
+              {
+                  name: 'skip-intro',
+                  position: 'right',
+                  html: getButtonHtml('片头', skipConfigRef.current.intro, skipConfigRef.current.intro > 0, '33, 150, 243'),
+                  tooltip: '设置/取消 片头跳过点',
+                  click: function () {
+                      const art = artRef.current;
+                      if (!art) return;
+                      const time = art.currentTime;
+                      const currentIntro = skipConfigRef.current.intro;
+                      const newIntro = currentIntro > 0 ? 0 : time;
+                      const config = { ...skipConfigRef.current, intro: newIntro };
+                      skipConfigRef.current = config;
+                      setSkipConfig(movieId, config);
+                      art.controls.update({
+                          name: 'skip-intro',
+                          html: getButtonHtml('片头', newIntro, newIntro > 0, '33, 150, 243')
+                      });
+                      if (art.notice) art.notice.show = newIntro > 0 ? `片头跳过点已设为: ${Math.floor(newIntro)}s` : `已取消片头跳过`;
+                  },
+              },
+              {
+                  name: 'skip-outro',
+                  position: 'right',
+                  html: getButtonHtml('片尾', skipConfigRef.current.outroOffset, skipConfigRef.current.outroOffset > 0, '255, 152, 0'),
+                  tooltip: '设置/取消 片尾跳过点',
+                  click: function () {
+                      const art = artRef.current;
+                      if (!art) return;
+                      const time = art.currentTime;
+                      const duration = art.duration || 0;
+                      if (duration <= 0) return;
+                      const offset = duration - time;
+                      const currentOutro = skipConfigRef.current.outroOffset;
+                      const newOutro = currentOutro > 0 ? 0 : offset;
+                      const config = { ...skipConfigRef.current, outroOffset: newOutro };
+                      skipConfigRef.current = config;
+                      setSkipConfig(movieId, config);
+                      art.controls.update({
+                          name: 'skip-outro',
+                          html: getButtonHtml('片尾', newOutro, newOutro > 0, '255, 152, 0')
+                      });
+                      if (art.notice) art.notice.show = newOutro > 0 ? `片尾跳过点已设为距结尾: ${Math.floor(newOutro)}s` : `已取消片尾跳过`;
+                  },
+              },
+              {
+                  name: 'show-episodes',
+                  position: 'right',
+                  html: `<div style="display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:13px;padding:4px 8px;border-radius:4px;background:rgba(255,255,255,0.15);color:white;transition:all 0.2s;">选集</div>`,
+                  tooltip: '选集列表',
+                  click: function () {
+                      const art = artRef.current;
+                      let layer = episodeLayerRef.current;
+                      if (!layer && art && art.template) layer = art.template.$container.querySelector('.art-ep-layer-box');
+                      if (layer) layer.style.display = (layer.style.display === 'none' || !layer.style.display) ? 'flex' : 'none';
+                  }
+              }
+          ],
+      });
+      holder.art = art;
+      art.__flags = holder.flags;
+      if (!isPreload) artRef.current = art;
+      art.on('ready', () => {
+          if (artRef.current === art) handleVideoReady(art);
+      });
+      art.on('fullscreen', (state: boolean) => { if (artRef.current === art) isFullscreenRef.current = state; });
+      art.on('fullscreenWeb', (state: boolean) => { if (artRef.current === art) isWebFullscreenRef.current = state; });
+      art.on('video:ratechange', () => { if (artRef.current === art) playbackRateRef.current = art.playbackRate; });
+      art.on('video:timeupdate', () => {
+          if (artRef.current !== art) return;
+          const time = art.currentTime;
+          const duration = art.duration;
+          if (time > 5) {
+              const url = currentUrlRef.current;
+              const ep = playListRef.current.find(item => item.url === url);
+              updateHistoryProgress(movieId, time, url, ep?.name);
+          }
+          const config = skipConfigRef.current;
+          if (config.outroOffset > 0 && duration > 0 && (duration - time) <= config.outroOffset) {
+              if (Math.abs(duration - time) > 1.5) {
+                   art.currentTime = duration;
+                   if (art.notice) art.notice.show = `自动跳过片尾`;
+              }
+          }
+      });
+      art.on('video:ended', () => {
+          if (artRef.current === art) handleNextEpisode();
+      });
+      return holder;
+  };
+
+  // 后台启动一个预加载槽位（缓冲约 30 秒）
+  const startPreloadSlot = async (containerIdx: number, url: string) => {
+      const gen = preloadGenerationRef.current;
+      pendingPreloadRef.current[containerIdx] = url;
+      try {
+          let artReady = await waitForGlobal('Artplayer', 5000);
+          let hlsReady = await waitForGlobal('Hls', 5000);
+          if (!artReady) { await loadScript(resolveAssetUrl('./js/artplayer.js')); artReady = await waitForGlobal('Artplayer', 10000); }
+          if (!hlsReady) { await loadScript(resolveAssetUrl('./js/hls.min.js')); hlsReady = await waitForGlobal('Hls', 10000); }
+          if (gen !== preloadGenerationRef.current || !preloadEnabledRef.current) return;
+
+          const container = containerRefs.current[containerIdx];
+          if (!container || containerIdx === activeContainerIdxRef.current || slotsRef.current[containerIdx]) return;
+          if (pendingPreloadRef.current[containerIdx] !== url) return;
+
+          let finalUrl = url;
+          if (effectiveAccEnabled && accConfig.url) {
+              const prefix = accConfig.url.endsWith('/') ? accConfig.url.slice(0, -1) : accConfig.url;
+              finalUrl = `${prefix}/${url}`;
+          }
+          let blobUrl: string | null = null;
+          if (enableAdBlock && url.includes('.m3u8')) {
+              try {
+                  const result = await fetchAndCleanM3u8(finalUrl);
+                  if (gen !== preloadGenerationRef.current || !preloadEnabledRef.current) return;
+                  if (result.removedCount > 0) {
+                      blobUrl = URL.createObjectURL(new Blob([result.content], { type: 'application/vnd.apple.mpegurl' }));
+                      finalUrl = blobUrl;
+                  }
+              } catch (e) {}
+          }
+          if (gen !== preloadGenerationRef.current || !preloadEnabledRef.current) {
+              if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (e) {} }
+              return;
+          }
+          if (containerIdx === activeContainerIdxRef.current || slotsRef.current[containerIdx]) {
+              if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (e) {} }
+              return;
+          }
+          const holder = createArtInstance(container, finalUrl, true);
+          slotsRef.current[containerIdx] = {
+              containerIdx,
+              url,
+              art: holder.art,
+              layerEl: holder.layerEl,
+              blobUrl,
+              preload: true,
+          };
+      } catch (e) {
+          console.warn('[preload] 预加载失败:', e);
+      } finally {
+          if (pendingPreloadRef.current[containerIdx] === url) delete pendingPreloadRef.current[containerIdx];
+      }
+  };
+
+  // 将预加载槽位无缝切换为当前活动播放器
+  const activatePreloadedSlot = (targetIdx: number, url: string) => {
+      const newSlot = slotsRef.current[targetIdx];
+      if (!newSlot || !newSlot.art) return false;
+      const oldIdx = activeContainerIdxRef.current;
+      if (oldIdx !== targetIdx) {
+          destroySlot(oldIdx);
+      }
+      activeContainerIdxRef.current = targetIdx;
+      activeLoadedUrlRef.current = url;
+      artRef.current = newSlot.art;
+      episodeLayerRef.current = newSlot.layerEl;
+      newSlot.preload = false;
+      try { if (newSlot.art.__flags) newSlot.art.__flags.preload = false; } catch (e) {}
+      setActiveContainerIdx(targetIdx);
+
+      const art = newSlot.art;
+      try {
+          const wasStopped = !!art.__preloadStopped;
+          art.__preloadStopped = false;
+          art.muted = false;
+          art.volume = 0.7;
+          if (art.video) { art.video.muted = false; art.video.volume = 0.7; }
+          if (playbackRateRef.current !== 1) art.playbackRate = playbackRateRef.current;
+          if (wasStopped && art.hls) { try { art.hls.startLoad(); } catch (e) {} }
+          const playPromise = art.play();
+          if (playPromise && playPromise.catch) playPromise.catch(() => {});
+      } catch (e) {}
+      handleVideoReady(art);
+      if (episodeLayerRef.current) {
+          episodeLayerRef.current.innerHTML = generateEpisodeLayerHtml(playListRef.current, url, currentSectionIndex);
+      }
+      return true;
+  };
+
   useEffect(() => {
+    // 切换影片或卸载时销毁所有播放器槽位
+    destroyAllSlots();
+    setActiveContainerIdx(0);
     return () => {
-        if (artRef.current) {
-            artRef.current.destroy(false);
-            artRef.current = null;
-        }
+        destroyAllSlots();
     };
   }, [movieId]);
+
+  // 后台预加载后 3 集，每集约 30 秒
+  useEffect(() => {
+    preloadGenerationRef.current++;
+    pendingPreloadRef.current = {};
+
+    if (!preloadEnabled) {
+        Object.keys(slotsRef.current).forEach(k => {
+            const idx = Number(k);
+            if (slotsRef.current[idx]?.preload) destroySlot(idx);
+        });
+        return;
+    }
+    if (!details || playList.length === 0 || !currentUrl) return;
+
+    const currentIndex = playList.findIndex(ep => ep.url === currentUrl);
+    if (currentIndex === -1) return;
+
+    const nextEpisodes = playList.slice(currentIndex + 1, currentIndex + 1 + PRELOAD_EPISODE_COUNT);
+    const wanted = new Set(nextEpisodes.map(e => e.url));
+
+    // 清理已经不在“后 3 集”窗口内的预加载播放器
+    // 注意：保留 url === currentUrl 的槽位，等待随后的 playVideo 效果把它激活为当前播放器
+    Object.keys(slotsRef.current).forEach(k => {
+        const idx = Number(k);
+        const slot = slotsRef.current[idx];
+        if (slot && slot.preload && !wanted.has(slot.url) && slot.url !== currentUrl) {
+            destroySlot(idx);
+        }
+    });
+
+    const activeIdx = activeContainerIdxRef.current;
+    nextEpisodes.forEach(ep => {
+        const exists = Object.keys(slotsRef.current).some(k => {
+            const idx = Number(k);
+            const s = slotsRef.current[idx];
+            return s && s.url === ep.url && (s.preload || idx === activeIdx);
+        });
+        if (exists) return;
+        const isLoading = Object.keys(pendingPreloadRef.current).some(k => pendingPreloadRef.current[Number(k)] === ep.url);
+        if (isLoading) return;
+        const freeIdx = Array.from({ length: PLAYER_SLOT_COUNT }, (_, i) => i).find(
+            i => i !== activeIdx && !slotsRef.current[i] && !pendingPreloadRef.current[i]
+        );
+        if (freeIdx === undefined) return;
+        startPreloadSlot(freeIdx, ep.url);
+    });
+  }, [preloadEnabled, currentUrl, playList, activeContainerIdx, details, movieId, effectiveAccEnabled, enableAdBlock]);
 
   useEffect(() => {
     if (!loading && details) {
@@ -913,20 +1379,50 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
   }, [loading, details]);
 
   useEffect(() => {
-    if (!currentUrl || !containerRef.current) return;
+    if (loadDetailsRunningRef.current) return;
+    if (!currentUrl) return;
+    const activeIdx = activeContainerIdxRef.current;
+    if (!containerRefs.current[activeIdx]) return;
     let cleanTimeoutId: any = null;
     let isMounted = true;
 
     const playVideo = async () => {
-        if (blobUrlRef.current) { URL.revokeObjectURL(blobUrlRef.current); blobUrlRef.current = null; }
         setCleanStatus('');
-        
+
+        // 当前集已加载/已由预加载槽激活
+        if (activeLoadedUrlRef.current === currentUrl && artRef.current) {
+            if (episodeLayerRef.current) {
+                episodeLayerRef.current.innerHTML = generateEpisodeLayerHtml(playListRef.current, currentUrlRef.current, currentSectionIndex);
+            }
+            return;
+        }
+
+        // 命中后台预加载槽位：直接无缝切换到已缓冲好的播放器
+        if (preloadEnabledRef.current) {
+            const hitIdx = Object.keys(slotsRef.current).map(Number).find(i => {
+                const s = slotsRef.current[i];
+                return s && s.preload && s.url === currentUrl && i !== activeContainerIdxRef.current;
+            });
+            if (hitIdx !== undefined) {
+                activatePreloadedSlot(hitIdx, currentUrl);
+                return;
+            }
+        }
+
+        // 常规加载：复用活动播放器或创建新播放器
+        const activeSlotBefore = slotsRef.current[activeContainerIdxRef.current];
+        if (activeSlotBefore?.blobUrl) {
+            try { URL.revokeObjectURL(activeSlotBefore.blobUrl); } catch (e) {}
+            activeSlotBefore.blobUrl = null;
+        }
+
         let finalUrl = currentUrl;
         if (effectiveAccEnabled && accConfig.url) {
             const prefix = accConfig.url.endsWith('/') ? accConfig.url.slice(0, -1) : accConfig.url;
             finalUrl = `${prefix}/${currentUrl}`;
         }
 
+        let createdBlobUrl: string | null = null;
         if (enableAdBlock && currentUrl.includes('.m3u8')) {
             try {
                 setCleanStatus('流处理中...');
@@ -934,208 +1430,60 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
                 if (isMounted && result.removedCount > 0) {
                     const blob = new Blob([result.content], { type: 'application/vnd.apple.mpegurl' });
                     finalUrl = URL.createObjectURL(blob);
-                    blobUrlRef.current = finalUrl;
+                    createdBlobUrl = finalUrl;
                     setCleanStatus(`✅ 已去除广告`);
                     cleanTimeoutId = setTimeout(() => { if (isMounted) setCleanStatus(''); }, 5000);
                 } else if (isMounted) setCleanStatus('');
             } catch (e) { if (isMounted) setCleanStatus(''); }
         }
 
-        if (!isMounted) return;
+        if (!isMounted) {
+            if (createdBlobUrl) { try { URL.revokeObjectURL(createdBlobUrl); } catch (e) {} }
+            return;
+        }
+        if (activeLoadedUrlRef.current === currentUrl && artRef.current) {
+            if (createdBlobUrl) { try { URL.revokeObjectURL(createdBlobUrl); } catch (e) {} }
+            return;
+        }
 
         try {
             let artReady = await waitForGlobal('Artplayer', 5000);
             let hlsReady = await waitForGlobal('Hls', 5000);
-            if (!artReady) { await loadScript("/js/artplayer.js"); artReady = await waitForGlobal('Artplayer', 10000); }
-            if (!hlsReady) { await loadScript("/js/hls.min.js"); hlsReady = await waitForGlobal('Hls', 10000); }
+            if (!artReady) { await loadScript(resolveAssetUrl('./js/artplayer.js')); artReady = await waitForGlobal('Artplayer', 10000); }
+            if (!hlsReady) { await loadScript(resolveAssetUrl('./js/hls.min.js')); hlsReady = await waitForGlobal('Hls', 10000); }
 
-            if (!isMounted) return;
+            if (!isMounted) {
+                if (createdBlobUrl) { try { URL.revokeObjectURL(createdBlobUrl); } catch (e) {} }
+                return;
+            }
             if (!window.Artplayer) throw new Error("Artplayer load failed");
 
             if (artRef.current) {
+                const curSlot = slotsRef.current[activeContainerIdxRef.current];
+                if (curSlot) {
+                    curSlot.blobUrl = createdBlobUrl;
+                    curSlot.url = currentUrl;
+                }
                 await artRef.current.switchUrl(finalUrl);
+                activeLoadedUrlRef.current = currentUrl;
                 if (episodeLayerRef.current) {
                     episodeLayerRef.current.innerHTML = generateEpisodeLayerHtml(playListRef.current, currentUrl, currentSectionIndex);
                 }
                 handleVideoReady(artRef.current);
             } else {
-                const ArtplayerConstructor = window.Artplayer;
-                const art = new ArtplayerConstructor({
-                    container: containerRef.current,
-                    url: finalUrl,
-                    type: 'm3u8',
-                    volume: 0.7,
-                    poster: details?.image, 
-                    autoplay: true,
-                    theme: '#2196F3',
-                    lang: 'zh-cn',
-                    lock: true,
-                    fastForward: true,
-                    screenshot: false,
-                    playbackRate: true,
-                    aspectRatio: true,
-                    fullscreen: true,
-                    fullscreenWeb: true,
-                    miniProgressBar: true,
-                    mutex: true,
-                    backdrop: true,
-                    playsInline: true,
-                    autoSize: false,
-                    autoMini: false,
-                    setting: true,
-                    pip: false,
-                    airplay: false,
-                    icons: {
-                        loading: `<div class="art-buffering-animation"><div class="ring-glow"></div><div class="ring-outer"></div><div class="ring-inner"></div><div class="icon-center"><i class="material-icons-round" style="font-size: 26px; color: #3b82f6;">smart_display</i></div></div>`,
-                    },
-                    customType: {
-                        m3u8: function (video: HTMLVideoElement, url: string, artInstance: any) {
-                            if (window.Hls && window.Hls.isSupported()) {
-                                const hls = new window.Hls(HLS_CONFIG);
-                                hls.loadSource(url);
-                                hls.attachMedia(video);
-                                artInstance.hls = hls;
-                                hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-                                    if (playbackRateRef.current !== 1) artInstance.playbackRate = playbackRateRef.current;
-                                    artInstance.play().catch(() => {});
-                                });
-                            } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-                                video.src = url;
-                            }
-                        }
-                    },
-                    layers: [
-                        {
-                            name: 'episode-layer',
-                            html: generateEpisodeLayerHtml(playListRef.current, currentUrl, currentSectionIndex),
-                            class: 'art-ep-layer-box',
-                            style: {
-                                display: 'none',
-                                position: 'absolute',
-                                top: '0',
-                                right: '0',
-                                bottom: '60px', 
-                                width: '300px',
-                                maxWidth: '80%',
-                                backgroundColor: 'rgba(20, 20, 20, 0.95)',
-                                backdropFilter: 'blur(10px)',
-                                zIndex: 200, 
-                                flexDirection: 'column',
-                                padding: '20px',
-                                overflow: 'hidden',
-                                transform: 'translateX(0)',
-                                borderLeft: '1px solid rgba(255,255,255,0.1)'
-                            },
-                            mounted: function($el: HTMLElement) {
-                                episodeLayerRef.current = $el;
-                                $el.addEventListener('click', (e) => {
-                                    const target = e.target as HTMLElement;
-                                    const item = target.closest('.art-ep-item');
-                                    const tab = target.closest('.art-ep-tab');
-                                    if (target === $el) {
-                                         $el.style.display = 'none';
-                                         return;
-                                    }
-                                    if (tab) {
-                                        const idx = Number((tab as HTMLElement).dataset.index);
-                                        if (!isNaN(idx)) setCurrentSectionIndex(idx);
-                                        return;
-                                    }
-                                    if (item) {
-                                         const url = (item as HTMLElement).dataset.url;
-                                         if (url && url !== currentUrlRef.current) {
-                                              historyTimeRef.current = 0;
-                                              hasAppliedHistorySeek.current = true;
-                                              setCurrentUrl(url);
-                                              $el.style.display = 'none';
-                                         }
-                                    }
-                                });
-                            }
-                        }
-                    ],
-                    controls: [
-                        {
-                            name: 'skip-intro',
-                            position: 'right',
-                            html: getButtonHtml('片头', skipConfigRef.current.intro, skipConfigRef.current.intro > 0, '33, 150, 243'),
-                            tooltip: '设置/取消 片头跳过点',
-                            click: function () {
-                                const art = artRef.current;
-                                if (!art) return;
-                                const time = art.currentTime;
-                                const currentIntro = skipConfigRef.current.intro;
-                                const newIntro = currentIntro > 0 ? 0 : time;
-                                const config = { ...skipConfigRef.current, intro: newIntro };
-                                skipConfigRef.current = config;
-                                setSkipConfig(movieId, config);
-                                art.controls.update({
-                                    name: 'skip-intro',
-                                    html: getButtonHtml('片头', newIntro, newIntro > 0, '33, 150, 243')
-                                });
-                                if (art.notice) art.notice.show = newIntro > 0 ? `片头跳过点已设为: ${Math.floor(newIntro)}s` : `已取消片头跳过`;
-                            },
-                        },
-                        {
-                            name: 'skip-outro',
-                            position: 'right',
-                            html: getButtonHtml('片尾', skipConfigRef.current.outroOffset, skipConfigRef.current.outroOffset > 0, '255, 152, 0'),
-                            tooltip: '设置/取消 片尾跳过点',
-                            click: function () {
-                                const art = artRef.current;
-                                if (!art) return;
-                                const time = art.currentTime;
-                                const duration = art.duration || 0;
-                                if (duration <= 0) return;
-                                const offset = duration - time;
-                                const currentOutro = skipConfigRef.current.outroOffset;
-                                const newOutro = currentOutro > 0 ? 0 : offset;
-                                const config = { ...skipConfigRef.current, outroOffset: newOutro };
-                                skipConfigRef.current = config;
-                                setSkipConfig(movieId, config);
-                                art.controls.update({
-                                    name: 'skip-outro',
-                                    html: getButtonHtml('片尾', newOutro, newOutro > 0, '255, 152, 0')
-                                });
-                                if (art.notice) art.notice.show = newOutro > 0 ? `片尾跳过点已设为距结尾: ${Math.floor(newOutro)}s` : `已取消片尾跳过`;
-                            },
-                        },
-                        {
-                            name: 'show-episodes',
-                            position: 'right',
-                            html: `<div style="display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:13px;padding:4px 8px;border-radius:4px;background:rgba(255,255,255,0.15);color:white;transition:all 0.2s;">选集</div>`,
-                            tooltip: '选集列表',
-                            click: function () {
-                                const art = artRef.current;
-                                let layer = episodeLayerRef.current;
-                                if (!layer && art && art.template) layer = art.template.$container.querySelector('.art-ep-layer-box');
-                                if (layer) layer.style.display = (layer.style.display === 'none' || !layer.style.display) ? 'flex' : 'none';
-                            }
-                        }
-                    ],
-                });
-                artRef.current = art;
-                art.on('ready', () => handleVideoReady(art));
-                art.on('fullscreen', (state: boolean) => { isFullscreenRef.current = state; });
-                art.on('fullscreenWeb', (state: boolean) => { isWebFullscreenRef.current = state; });
-                art.on('video:ratechange', () => { playbackRateRef.current = art.playbackRate; });
-                art.on('video:timeupdate', () => {
-                    const time = art.currentTime;
-                    const duration = art.duration;
-                    if (time > 5) {
-                        const url = currentUrlRef.current;
-                        const ep = playListRef.current.find(item => item.url === url);
-                        updateHistoryProgress(movieId, time, url, ep?.name);
-                    }
-                    const config = skipConfigRef.current;
-                    if (config.outroOffset > 0 && duration > 0 && (duration - time) <= config.outroOffset) {
-                        if (Math.abs(duration - time) > 1.5) {
-                             art.currentTime = duration;
-                             if (art.notice) art.notice.show = `自动跳过片尾`;
-                        }
-                    }
-                });
-                art.on('video:ended', () => handleNextEpisode());
+                const container = containerRefs.current[activeContainerIdxRef.current];
+                if (!container) throw new Error("Player container missing");
+                const holder = createArtInstance(container, finalUrl, false);
+                activeLoadedUrlRef.current = currentUrl;
+                episodeLayerRef.current = holder.layerEl;
+                slotsRef.current[activeContainerIdxRef.current] = {
+                    containerIdx: activeContainerIdxRef.current,
+                    url: currentUrl,
+                    art: holder.art,
+                    layerEl: holder.layerEl,
+                    blobUrl: createdBlobUrl,
+                    preload: false,
+                };
             }
         } catch (e) { 
             console.error(e);
@@ -1195,6 +1543,18 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
         .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
         .custom-scrollbar::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 4px; }
         .dark .custom-scrollbar::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); }
+
+        /* 网页全屏兜底：旧版 Android WebView 不支持 inset 简写，改用 top/left/right/bottom 铺满视口 */
+        .art-fullscreen-web {
+            position: fixed !important;
+            top: 0 !important;
+            left: 0 !important;
+            right: 0 !important;
+            bottom: 0 !important;
+            width: 100% !important;
+            height: 100% !important;
+            z-index: 9999 !important;
+        }
         
         .art-control-volume { display: none !important; }
 
@@ -1445,7 +1805,18 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
           
           {/* 视频容器 (自适应高度) */}
           <div className="flex-1 relative w-full overflow-hidden">
-             <div ref={containerRef} className="absolute inset-0 w-full h-full"></div>
+             {Array.from({ length: PLAYER_SLOT_COUNT }, (_, idx) => (
+                <div
+                    key={idx}
+                    ref={(el) => { containerRefs.current[idx] = el; }}
+                    className="absolute inset-0 w-full h-full"
+                    style={{
+                        visibility: idx === activeContainerIdx ? 'visible' : 'hidden',
+                        pointerEvents: idx === activeContainerIdx ? 'auto' : 'none',
+                        zIndex: idx === activeContainerIdx ? 2 : 1,
+                    }}
+                />
+             ))}
              {cleanStatus && <div className="absolute top-4 left-4 z-50 pointer-events-none"><div className="bg-black/70 text-green-400 px-3 py-1.5 rounded-lg text-[10px] backdrop-blur-md flex items-center space-x-2"><span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span><span>{cleanStatus}</span></div></div>}
           </div>
 
