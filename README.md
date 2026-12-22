@@ -12,10 +12,11 @@ A modern video streaming application built with React and Vite, optimized for Ve
 
 工作流文件：`.github/workflows/build.yml`
 
-- **触发条件**：
-  - 手动构建：Actions -> `Build & Release` -> `Run workflow`，可选择版本递增方式（`patch` / `minor` / `major` / `none`）、指定版本号、是否创建 GitHub Release（默认勾选）。
-  - 推送 `v*` 标签：直接用标签版本号构建并发布 Release，例如 `git tag v1.0.0 && git push origin v1.0.0`。
-  - 推送到 `main` / `master`、Pull Request：用当前版本号构建产物，不递增、不发布 Release。
+- **触发条件**：仅手动触发，不随 push / PR / tag 自动构建。操作路径：Actions -> `Build & Release` -> `Run workflow`，可选择：
+  - 版本递增方式（`patch` / `minor` / `major` / `none`）
+  - 指定版本号（可选）
+  - 是否创建 GitHub Release（默认勾选）
+  - 是否同时部署网页版到 Cloudflare Pages / Vercel（默认不勾选，需已配置对应 Secrets）
 - **版本号递增机制**（`scripts/version.mjs`）：
   - 版本基数为仓库最新的 `v*` 标签；仓库还没有标签时，首次发布固定为 `1.0.0`。
   - 之后手动构建按选择递增：`patch`（1.0.0 -> 1.0.1）、`minor`（1.0.0 -> 1.1.0）、`major`（1.0.0 -> 2.0.0）；填写“指定版本号”则直接使用该版本。
@@ -24,14 +25,14 @@ A modern video streaming application built with React and Vite, optimized for Ve
   - `streamhub-web`：`StreamHub-web-<版本>.zip`（静态站点，可直接部署 Vercel / Cloudflare Pages）与 `StreamHub-single-<版本>.html`（单文件离线版）。
   - `streamhub-android`：`StreamHub-android-4.x-<版本>-release.apk`（minSdk 19，原生 WebView 壳 + Vite legacy 产物）。
   - `streamhub-windows`：`StreamHub Setup <版本>.exe` 等 Windows NSIS 安装包（electron-builder 输出，x64 + ia32）。
-- **GitHub Release**：推送 `v*` 标签，或手动触发并勾选 `release` 时，自动创建对应 `v<版本>` 标签与 Release 并上传三端产物。
+- **GitHub Release**：手动触发并勾选 `release` 时，自动创建对应 `v<版本>` 标签与 Release 并上传三端产物。
 - **安卓签名**：默认在 CI 中生成临时签名证书；如需固定签名，可在仓库 Secrets 配置：
   - `ANDROID_KEYSTORE_BASE64`（keystore 文件 base64）
   - `ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`
 
 ### 可选的自动部署网页版
 
-推送到 `main` 时，如配置了对应 Secrets，工作流会自动部署网页版；未配置则自动跳过：
+手动触发时勾选 `deploy`，且配置了对应 Secrets，工作流会部署网页版；未配置则自动跳过：
 
 - **Cloudflare Pages**：`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`；可选仓库变量 `CLOUDFLARE_PAGES_PROJECT`（默认 `streamhub`）。仓库已包含 `functions/api/proxy.js`（Pages Function）与 `public/_redirects`。
 - **Vercel**：`VERCEL_TOKEN`；可选 `VERCEL_ORG_ID`、`VERCEL_PROJECT_ID`。仓库已包含 `api/proxy.js` 与 `vercel.json`。

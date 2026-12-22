@@ -108,6 +108,7 @@ export interface HomeProps {
   onUpdateDisabledSources: (disabledApis: string[]) => void; // 新增：管理禁用的内置源
   onResetSources: () => void; // 新增：重置源站
   onSearch: (query: string, autoAggregate?: boolean) => void; 
+  onOpenSearch: () => void;
   savedState: HomeViewState;
   onStateUpdate: (updates: Partial<HomeViewState>) => void;
 }

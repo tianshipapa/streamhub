@@ -1,6 +1,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import Header from './components/Header';
+import SearchDialog from './components/SearchDialog';
 import Footer from './components/Footer';
 import Home from './views/Home';
 import Search from './views/Search';
@@ -62,6 +63,7 @@ const App: React.FC = () => {
   });
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchDialogOpen, setSearchDialogOpen] = useState(false);
   const [selectedMovieId, setSelectedMovieId] = useState<string>('');
   const [selectedMovie, setSelectedMovie] = useState<Movie | null>(null);
   
@@ -267,6 +269,7 @@ const App: React.FC = () => {
           onUpdateDisabledSources={handleUpdateDisabledSources}
           onResetSources={handleResetSources}
           onSearch={handleSearch} 
+          onOpenSearch={() => setSearchDialogOpen(true)}
           savedState={homeViewState} 
           onStateUpdate={updateHomeState} 
         />;
@@ -280,7 +283,18 @@ const App: React.FC = () => {
 
   return (
     <div className="flex flex-col min-h-screen font-display">
-      <Header currentView={currentView} setView={handleViewChange} onBack={handleBack} onSearch={handleSearch} />
+      <Header
+        currentView={currentView}
+        setView={handleViewChange}
+        onBack={handleBack}
+        onSearch={handleSearch}
+        onOpenSearch={() => setSearchDialogOpen(true)}
+      />
+      <SearchDialog
+        open={searchDialogOpen}
+        onClose={() => setSearchDialogOpen(false)}
+        onSearch={(query) => handleSearch(query)}
+      />
       {renderView()}
       <Footer currentView={currentView} />
     </div>

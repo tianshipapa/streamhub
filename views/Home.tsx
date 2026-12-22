@@ -84,6 +84,7 @@ const Home: React.FC<ExtendedHomeProps> = ({
   onUpdateDisabledSources,
   onResetSources,
   onSearch,
+  onOpenSearch,
   savedState,
   onStateUpdate
 }) => {
@@ -461,7 +462,7 @@ const Home: React.FC<ExtendedHomeProps> = ({
       {/* 顶部主切换栏 */}
       <section className="mb-6 sm:mb-8">
           {/* Mobile Layout - Grid */}
-          <div className="grid grid-cols-4 gap-2 sm:hidden bg-white dark:bg-slate-800 p-2 rounded-2xl border border-gray-200 dark:border-gray-700 shadow-sm">
+          <div className="grid grid-cols-5 gap-2 sm:hidden bg-white dark:bg-slate-800 p-2 rounded-2xl border border-gray-200 dark:border-gray-700 shadow-sm">
              <MobileNavButton 
                  active={mode === 'SOURCE'}
                  onClick={() => { setMode('SOURCE'); onStateUpdate({ isDoubanMode: false }); }}
@@ -483,6 +484,13 @@ const Home: React.FC<ExtendedHomeProps> = ({
                  icon="collections_bookmark"
                  label="收藏"
                  colorClass="bg-purple-50 dark:bg-purple-900/20 text-purple-600 dark:text-purple-400"
+             />
+             <MobileNavButton 
+                 active={false}
+                 onClick={onOpenSearch}
+                 icon="search"
+                 label="搜索"
+                 colorClass="bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400"
              />
              <MobileNavButton 
                  active={mode === 'SETTINGS'}
@@ -517,8 +525,15 @@ const Home: React.FC<ExtendedHomeProps> = ({
                 </button>
              </div>
              
-             {/* 独立的设置按钮 - 无下拉菜单 */}
-             <div className="ml-auto pl-2">
+             {/* 搜索按钮 + 独立的设置按钮 */}
+             <div className="ml-auto pl-2 flex items-center gap-2">
+                 <button 
+                    onClick={onOpenSearch}
+                    className="p-3 rounded-xl transition-all bg-gray-100 dark:bg-slate-700 text-gray-500 hover:bg-blue-100 hover:text-blue-600 dark:hover:bg-slate-600 dark:hover:text-blue-400"
+                    title="搜索"
+                 >
+                     <Icon name="search" className="text-xl" />
+                 </button>
                  <button 
                     onClick={() => setMode('SETTINGS')}
                     className={`p-3 rounded-xl transition-all ${mode === 'SETTINGS' ? 'bg-gray-200 dark:bg-slate-600 text-gray-900 dark:text-white' : 'bg-gray-100 dark:bg-slate-700 text-gray-500 hover:bg-gray-200 dark:hover:bg-slate-600'}`}
