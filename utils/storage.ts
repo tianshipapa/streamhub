@@ -204,8 +204,9 @@ export const setDoubanProxyUrl = (url: string): void => {
 // --- 预开下一集（后台预加载后3集，每集约30秒） ---
 export const getPreloadNextEnabled = (): boolean => {
     try {
-        return localStorage.getItem(PRELOAD_NEXT_ENABLED_KEY) === 'true';
-    } catch (e) { return false; }
+        // 默认开启：仅当用户显式关闭（存储为 'false'）时才算关闭
+        return localStorage.getItem(PRELOAD_NEXT_ENABLED_KEY) !== 'false';
+    } catch (e) { return true; }
 };
 
 export const setPreloadNextEnabled = (enabled: boolean): void => {
