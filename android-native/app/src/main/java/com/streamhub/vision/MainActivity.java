@@ -2,19 +2,25 @@ package com.streamhub.vision;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.Manifest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -134,7 +140,49 @@ public class MainActivity extends Activity {
             }
         });
 
+        // 注入原生下载桥：无浏览器的电视/盒子可通过系统 DownloadManager 直接下载，不依赖浏览器
+        webView.addJavascriptInterface(new DownloadBridge(), "StreamHubNative");
+
         webView.loadUrl("file:///android_asset/www/index.html");
+    }
+
+    /** 供网页调用的系统下载桥 */
+    private class DownloadBridge {
+        @JavascriptInterface
+        public void download(final String url, final String filename) {
+            if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) return;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    startSystemDownload(url, filename);
+                }
+            });
+        }
+    }
+
+    private void startSystemDownload(String url, String filename) {
+        try {
+            if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 28
+                    && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1001);
+                Toast.makeText(this, "请允许存储权限后再次点击「直接下载」", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String safeName = (filename == null || filename.trim().isEmpty())
+                    ? "StreamHub-download" : filename.replaceAll("[^a-zA-Z0-9._-]", "_");
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+            req.setTitle("StreamHub 下载");
+            req.setDescription(safeName);
+            req.setAllowedNetworkTypes(DownloadManager.Request.NETWORK_WIFI | DownloadManager.Request.NETWORK_MOBILE);
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName);
+            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) throw new IllegalStateException("DownloadManager unavailable");
+            dm.enqueue(req);
+            Toast.makeText(this, "已开始下载：" + safeName, Toast.LENGTH_SHORT).show();
+        } catch (Throwable e) {
+            Toast.makeText(this, "直接下载失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     /** 页面进入全屏：把 WebView 传入的全屏视图铺满屏幕，隐藏系统栏并横屏显示 */

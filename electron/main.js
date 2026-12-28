@@ -1,5 +1,5 @@
 
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, session } = require('electron');
 const http = require('http');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -61,6 +61,28 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 }
+
+// 原生直接下载：不打开外部浏览器，保存到默认下载目录（供无浏览器/受限 WebView 场景使用）
+ipcMain.handle('streamhub:direct-download', (event, url, filename) => {
+  return new Promise((resolve) => {
+    if (!/^https?:\/\//i.test(String(url || ''))) return resolve(false);
+    let settled = false;
+    const finish = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+    const onWillDownload = (evt, item) => {
+      session.defaultSession.removeListener('will-download', onWillDownload);
+      const safeName = String(filename || item.getFilename() || 'StreamHub-download').replace(/[^a-zA-Z0-9._-]/g, '_');
+      try { item.setSavePath(path.join(app.getPath('downloads'), safeName)); } catch (e) {}
+      item.once('done', () => finish(true));
+      item.once('error', () => finish(false));
+    };
+    session.defaultSession.on('will-download', onWillDownload);
+    session.defaultSession.downloadURL(url);
+    setTimeout(() => {
+      session.defaultSession.removeListener('will-download', onWillDownload);
+      finish(false);
+    }, 15000);
+  });
+});
 
 app.whenReady().then(async () => {
   try { await startLocalProxy(); } catch (e) { console.warn('Local proxy unavailable:', e.message); }
