@@ -27,58 +27,74 @@ const PROXIES: ProxyConfig[] = [
   { url: 'https://api.allorigins.win/get?url=', type: 'query' }
 ];
 
+/**
+ * 创建同时受「超时」与「外部中断」控制的 AbortSignal，兼容旧版 WebView。
+ * 中断检测时可直接 abort 当前 fetch，无需等待超时结束。
+ */
+const createAbortSignal = (timeoutMs: number, externalSignal?: AbortSignal) => {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const onExternalAbort = () => { if (controller) controller.abort(); };
+
+  if (controller && externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else if (externalSignal.addEventListener) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => { if (controller) controller.abort(); }, timeoutMs);
+  return {
+    signal: controller ? controller.signal : undefined,
+    clear: () => {
+      clearTimeout(timeoutId);
+      if (externalSignal && externalSignal.removeEventListener) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  };
+};
+
+const createAbortError = () => {
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+};
+
 export const fetchViaProxy = async (targetUrl: string, externalSignal?: AbortSignal): Promise<string> => {
-  let lastError = null;
+  let lastError: any = null;
   // 增加超时时间到 15s，防止网络波动导致的 signal aborted
   const TIMEOUT_MS = 15000;
+
+  if (externalSignal?.aborted) throw createAbortError();
 
   // 0) 优先直连：多数资源站 API 支持 CORS（Access-Control-Allow-Origin: *）且网络可达，
   //    直连比公共代理更快更稳。直连失败（CORS/超时）自动回退到下方代理链。
   if (targetUrl.startsWith('https://') || targetUrl.startsWith('http://')) {
+    const direct = createAbortSignal(8000, externalSignal);
     try {
-      const directCtrl = new AbortController();
-      const directTimer = setTimeout(() => directCtrl.abort(), 8000);
-      const directResp = await fetch(targetUrl, { signal: directCtrl.signal });
-      clearTimeout(directTimer);
+      const directResp = await fetch(targetUrl, { signal: direct.signal });
       if (directResp.ok) {
         const directText = await directResp.text();
         if (directText && directText.trim().length > 0) return directText;
       }
     } catch (e) {
       lastError = e; // 直连不可用（CORS 拒绝/网络不通），继续走代理链
+    } finally {
+      direct.clear();
     }
+    if (externalSignal?.aborted) throw createAbortError();
   }
 
   for (const proxy of PROXIES) {
-    if (externalSignal?.aborted) throw new Error("Aborted");
+    if (externalSignal?.aborted) throw createAbortError();
     
     try {
       const url = proxy.type === 'query' ? `${proxy.url}${encodeURIComponent(targetUrl)}` : `${proxy.url}${targetUrl}`;
-      
-      // Polyfill safety: Ensure AbortController exists
-      let signal;
-      let timeoutId;
-      
-      if (typeof AbortController !== 'undefined') {
-          const controller = new AbortController();
-          timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
-          
-          if (externalSignal) {
-            // Safe check for AbortSignal.any support
-            if ((typeof AbortSignal !== 'undefined') && (AbortSignal as any).any) {
-              signal = (AbortSignal as any).any([controller.signal, externalSignal]);
-            } else {
-              // Fallback: use internal timeout signal, but respect external abort manually in catch
-              signal = controller.signal;
-            }
-          } else {
-             signal = controller.signal;
-          }
-      }
+      const timed = createAbortSignal(TIMEOUT_MS, externalSignal);
 
       try {
-        const response = await fetch(url, { signal });
-        if (timeoutId) clearTimeout(timeoutId);
+        const response = await fetch(url, { signal: timed.signal });
         
         if (response.ok) {
           let text = await response.text();
@@ -90,7 +106,7 @@ export const fetchViaProxy = async (targetUrl: string, externalSignal?: AbortSig
              } catch(e) {}
           }
 
-            if (text && text.trim().length > 0) {
+          if (text && text.trim().length > 0) {
             // 资源站 API 的合法响应是 XML/JSON；代理返回 HTML 一律是错误页（500/522/网关页），必须丢弃换下一个代理
             if (text.trim().toLowerCase().startsWith('<!doctype html') || text.trim().toLowerCase().startsWith('<html')) {
                if (targetUrl.includes('douban.com')) return text; // 豆瓣网页数据本身是 HTML
@@ -101,9 +117,7 @@ export const fetchViaProxy = async (targetUrl: string, externalSignal?: AbortSig
         }
         throw new Error(`HTTP status ${response.status}`);
       } catch (e: any) {
-        if (timeoutId) clearTimeout(timeoutId);
-        
-        // 外部手动取消
+        // 外部手动取消：立即终止整条代理链
         if (externalSignal?.aborted) throw e;
 
         // 内部超时处理
@@ -113,6 +127,8 @@ export const fetchViaProxy = async (targetUrl: string, externalSignal?: AbortSig
         } else {
              lastError = e;
         }
+      } finally {
+        timed.clear();
       }
     } catch (error: any) {
       if (externalSignal?.aborted) throw error;

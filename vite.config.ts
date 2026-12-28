@@ -4,6 +4,22 @@ import react from '@vitejs/plugin-react';
 // @ts-ignore
 import legacy from '@vitejs/plugin-legacy';
 import { fileURLToPath, URL } from 'url';
+// @ts-ignore: 零依赖的本地代理服务，开发模式直接复用其 handler
+import { proxyHandler } from './scripts/douban-proxy.mjs';
+
+const localProxyPlugin = {
+  name: 'streamhub-local-proxy',
+  configureServer(server: any) {
+    server.middlewares.use((req: any, res: any, next: any) => {
+      const pathname = (req.url || '').split('?')[0];
+      if (pathname === '/api/proxy' || pathname === '/api/douban' || pathname === '/api/health') {
+        proxyHandler(req, res);
+        return;
+      }
+      next();
+    });
+  }
+};
 
 export default defineConfig({
   // 关键修改：Electron 环境下必须使用相对路径 './'，否则加载不到资源
@@ -14,6 +30,7 @@ export default defineConfig({
     }
   },
   plugins: [
+    localProxyPlugin,
     react(),
     legacy({
       targets: ['android >= 4.4', 'chrome >= 30', 'ios >= 9', 'ie >= 11'],
@@ -32,11 +49,6 @@ export default defineConfig({
     }
   },
   server: {
-    proxy: {
-      '/api': {
-        target: 'http://localhost:3000', 
-        changeOrigin: true
-      }
-    }
+    host: true
   }
 });

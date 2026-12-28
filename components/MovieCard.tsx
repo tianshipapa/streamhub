@@ -16,12 +16,14 @@ const MovieCard: React.FC<MovieCardProps> = ({ movie, viewType, onClick, progres
   
   const [imgSrc, setImgSrc] = useState<string>(movie.image);
   const [hasError, setHasError] = useState(false);
+  const [retriedDirect, setRetriedDirect] = useState(false);
   const [showSourceSelector, setShowSourceSelector] = useState(false);
   const selectorRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setImgSrc(movie.image);
     setHasError(false);
+    setRetriedDirect(false);
   }, [movie.image]);
 
   useEffect(() => {
@@ -34,6 +36,12 @@ const MovieCard: React.FC<MovieCardProps> = ({ movie, viewType, onClick, progres
 
   const handleImageError = () => {
     if (hasError) return;
+    // 代理图加载失败时，先降级直连原图（页面已配置 no-referrer）再显示占位图
+    if (!retriedDirect && movie.image && imgSrc !== movie.image && movie.image.includes('doubanio.com')) {
+      setRetriedDirect(true);
+      setImgSrc(movie.image);
+      return;
+    }
     setImgSrc(`https://images.placeholders.dev/?width=300&height=450&text=${encodeURIComponent(movie.title || '暂无封面')}&fontSize=20&bgColor=%231e293b&textColor=%23ffffff`);
     setHasError(true);
   };

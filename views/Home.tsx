@@ -1,6 +1,6 @@
 
-import React, { useEffect, useState, useLayoutEffect, useRef } from 'react';
-import { Movie, HomeProps, Source } from '../types';
+import React, { useEffect, useState, useLayoutEffect, useRef, useMemo } from 'react';
+import { Movie, HomeProps, Source, SourceSortMode, DoubanProxyMode } from '../types';
 import MovieCard from '../components/MovieCard';
 import DoubanModule from './DoubanList'; // Import the new smart module
 import { Icon } from '../components/Icon';
@@ -21,11 +21,16 @@ import {
   getAccelerationConfig,
   setAccelerationConfig,
   getDoubanProxyUrl,
-  setDoubanProxyUrl,
+  getDoubanProxyMode,
+  setDoubanProxyConfig,
   getPreloadNextEnabled,
   setPreloadNextEnabled,
-  DEFAULT_DOUBAN_PROXY
+  getSourceSortMode,
+  setSourceSortMode,
+  getSourceLatencies,
+  setSourceLatencies
 } from '../utils/storage';
+import { resolveDoubanProxy, clearDoubanProxyCache, ProxyResolution } from '../utils/proxy';
 
 const REMOTE_SOURCE_PRESETS = [
     { name: '在线源', url: 'https://a.wokaotianshi.eu.org/jgcj/zcying.json' },
@@ -45,6 +50,38 @@ interface MaintenanceStats {
 interface ExtendedHomeProps extends HomeProps {
   allSources: Source[]; 
 }
+
+const SOURCE_SORT_OPTIONS: { value: SourceSortMode; label: string; icon: string }[] = [
+  { value: 'default', label: '默认顺序', icon: 'view_list' },
+  { value: 'latency-asc', label: '延迟低→高', icon: 'arrow_upward' },
+  { value: 'latency-desc', label: '延迟高→低', icon: 'arrow_downward' }
+];
+
+const DOUBAN_PROXY_MODE_OPTIONS: { value: DoubanProxyMode; label: string; icon: string }[] = [
+  { value: 'auto', label: '本地自适应', icon: 'lan' },
+  { value: 'direct', label: '直连', icon: 'http' },
+  { value: 'custom', label: '自定义代理', icon: 'link' }
+];
+
+const SortControl: React.FC<{
+  value: SourceSortMode;
+  onChange: (mode: SourceSortMode) => void;
+  compact?: boolean;
+}> = ({ value, onChange, compact }) => (
+  <div className="flex items-center gap-1 bg-gray-100 dark:bg-slate-900/70 p-1 rounded-lg flex-wrap">
+    {SOURCE_SORT_OPTIONS.map(opt => (
+      <button
+        key={opt.value}
+        onClick={() => onChange(opt.value)}
+        title={opt.value === 'default' ? '恢复为源列表切换项默认顺序' : opt.label}
+        className={`flex items-center space-x-1 px-2.5 py-1 rounded-md text-[11px] font-bold transition-all outline-none focus:ring-2 focus:ring-blue-500 ${value === opt.value ? 'bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200'}`}
+      >
+        <Icon name={opt.icon} className="text-[13px]" />
+        {!compact && <span>{opt.label}</span>}
+      </button>
+    ))}
+  </div>
+);
 
 const MobileNavButton = ({ 
   active, 
@@ -103,14 +140,26 @@ const Home: React.FC<ExtendedHomeProps> = ({
   const [selectedApis, setSelectedApis] = useState<Set<string>>(new Set());
   const [isCheckingSources, setIsCheckingSources] = useState(false);
   const [checkProgress, setCheckProgress] = useState({ current: 0, total: 0, name: '' });
+  const [checkInterrupted, setCheckInterrupted] = useState(false);
+  const [checkMode, setCheckMode] = useState<'check' | 'latency' | null>(null);
   const [maintenanceStats, setMaintenanceStats] = useState<MaintenanceStats | null>(null);
+  const checkAbortRef = useRef<AbortController | null>(null);
+
+  // 源排序与延迟缓存
+  const [sourceSort, setSourceSortState] = useState<SourceSortMode>(() => getSourceSortMode());
+  const [sourceLatencies, setSourceLatenciesState] = useState<Record<string, number>>(() => getSourceLatencies());
 
   // 加速配置状态
   const [accConfig, setAccConfig] = useState(() => getAccelerationConfig());
   const [accUrlInput, setAccUrlInput] = useState(accConfig.url);
 
-  // 豆瓣代理配置状态
-  const [doubanProxyInput, setDoubanProxyInput] = useState(() => getDoubanProxyUrl());
+  // 豆瓣代理配置状态：默认本地自适应，不再默认 cfkua
+  const [doubanProxyMode, setDoubanProxyModeState] = useState<DoubanProxyMode>(() => getDoubanProxyMode());
+  const [doubanProxyInput, setDoubanProxyInput] = useState(() => (
+    getDoubanProxyMode() === 'custom' ? getDoubanProxyUrl() : ''
+  ));
+  const [proxyResolution, setProxyResolution] = useState<ProxyResolution | null>(null);
+  const [testingProxy, setTestingProxy] = useState(false);
 
   // 预开下一集（后台预加载后3集，每集约30秒）
   const [preloadNext, setPreloadNext] = useState(() => getPreloadNextEnabled());
@@ -174,6 +223,47 @@ const Home: React.FC<ExtendedHomeProps> = ({
     }
   }, [savedState.loading, mode]);
 
+  const compareByLatency = (a: Source, b: Source): number => {
+    if (sourceSort === 'default') return 0;
+    const la = sourceLatencies[a.api];
+    const lb = sourceLatencies[b.api];
+    const aValid = typeof la === 'number' && la >= 0;
+    const bValid = typeof lb === 'number' && lb >= 0;
+    if (aValid && bValid) return sourceSort === 'latency-asc' ? la - lb : lb - la;
+    if (aValid) return -1; // 未测速/失败源始终排在末尾
+    if (bValid) return 1;
+    return 0;
+  };
+
+  const sortedSources = useMemo(() => (
+    sourceSort === 'default' ? sources : [...sources].sort(compareByLatency)
+  ), [sources, sourceSort, sourceLatencies]);
+
+  const sortedAllSources = useMemo(() => (
+    sourceSort === 'default' ? allSources : [...allSources].sort(compareByLatency)
+  ), [allSources, sourceSort, sourceLatencies]);
+
+  const getLatencyLabel = (api: string): string | null => {
+    const ms = sourceLatencies[api];
+    if (typeof ms !== 'number') return null;
+    return ms >= 0 ? `${ms}ms` : '超时';
+  };
+
+  const getLatencyClass = (api: string): string => {
+    const ms = sourceLatencies[api];
+    if (typeof ms !== 'number' || ms < 0) return 'bg-red-50 text-red-500';
+    if (ms < 500) return 'bg-green-50 text-green-600';
+    if (ms < 1500) return 'bg-amber-50 text-amber-600';
+    return 'bg-red-50 text-red-500';
+  };
+
+  const changeSourceSort = (mode: SourceSortMode) => {
+    setSourceSortState(mode);
+    setSourceSortMode(mode);
+  };
+
+  useEffect(() => () => { checkAbortRef.current?.abort(); }, []);
+
   const loadData = async (apiUrl: string, typeId: string, pageNum: number) => {
     // 源站加载逻辑：只操作 loading/error
     if (pageNum === 1) onStateUpdate({ loading: true, error: false });
@@ -210,63 +300,175 @@ const Home: React.FC<ExtendedHomeProps> = ({
       }
   };
 
+  // 将外部中断与单源超时组合，保证中断即时生效
+  const createLinkedSignal = (parent: AbortController, timeoutMs: number) => {
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    if (parent.signal.aborted) controller.abort();
+    else if (parent.signal.addEventListener) parent.signal.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return {
+      signal: controller.signal,
+      clear: () => {
+        clearTimeout(timer);
+        if (parent.signal.removeEventListener) parent.signal.removeEventListener('abort', onParentAbort);
+      }
+    };
+  };
+
+  const probeSource = async (s: Source, signal: AbortSignal) => {
+    const separator = s.api.includes('?') ? '&' : '?';
+    const testUrl = `${s.api}${separator}ac=list`;
+    const start = Date.now();
+    const result = await fetchViaProxy(testUrl, signal);
+    return { result, latency: Date.now() - start };
+  };
+
+  const isHealthyResponse = (result: string) => !!result && (
+    result.includes('vod') || result.includes('list') || result.includes('class') || result.includes('code":200')
+  );
+
+  const stopSourceCheck = () => {
+    checkAbortRef.current?.abort();
+  };
+
   const runSourceCheck = async () => {
     if (isCheckingSources) return;
+    const controller = new AbortController();
+    checkAbortRef.current = controller;
     setIsCheckingSources(true);
+    setCheckMode('check');
+    setCheckInterrupted(false);
     setMaintenanceStats(null);
-    
-    const totalToMaintenace = allSources.length;
-    if (totalToMaintenace === 0) {
-        alert('当前没有源站可供检测');
-        setIsCheckingSources(false);
-        return;
+
+    const total = allSources.length;
+    if (total === 0) {
+      checkAbortRef.current = null;
+      setIsCheckingSources(false);
+      setCheckMode(null);
+      alert('当前没有源站可供检测');
+      return;
     }
 
-    setCheckProgress({ current: 0, total: totalToMaintenace, name: '准备开始全量扫描...' });
+    setCheckProgress({ current: 0, total, name: '准备开始全量扫描...' });
 
     const seenApis = new Set<string>();
     const workingSources: Source[] = [];
     const deadApis: string[] = [];
     const duplicateApis: string[] = [];
+    const latencies: Record<string, number> = { ...sourceLatencies };
     let duplicatesCount = 0;
     let deadCount = 0;
+    let checkedCount = 0;
 
-    for (let i = 0; i < allSources.length; i++) {
-        const s = allSources[i];
-        setCheckProgress({ current: i + 1, total: totalToMaintenace, name: `检测: ${s.name}` });
+    for (let i = 0; i < total; i++) {
+      if (controller.signal.aborted) break;
+      const s = allSources[i];
+      setCheckProgress({ current: i + 1, total, name: `检测: ${s.name}` });
 
-        if (seenApis.has(s.api)) {
-            duplicatesCount++;
-            duplicateApis.push(s.api);
-            continue;
+      if (seenApis.has(s.api)) {
+        duplicatesCount++;
+        duplicateApis.push(s.api);
+        continue;
+      }
+
+      const linked = createLinkedSignal(controller, 12000);
+      try {
+        const { result, latency } = await probeSource(s, linked.signal);
+        linked.clear();
+        if (controller.signal.aborted) break;
+        checkedCount++;
+        if (isHealthyResponse(result)) {
+          workingSources.push(s);
+          seenApis.add(s.api);
+          latencies[s.api] = latency;
+        } else {
+          deadCount++;
+          deadApis.push(s.api);
+          latencies[s.api] = -1;
         }
+      } catch (err) {
+        linked.clear();
+        if (controller.signal.aborted) break;
+        checkedCount++;
+        deadCount++;
+        deadApis.push(s.api);
+        latencies[s.api] = -1;
+      }
+    }
 
-        try {
-            const separator = s.api.includes('?') ? '&' : '?';
-            const testUrl = `${s.api}${separator}ac=list`;
-            const result = await fetchViaProxy(testUrl);
-            if (result && (result.includes('vod') || result.includes('list') || result.includes('class') || result.includes('code":200'))) {
-                workingSources.push(s);
-                seenApis.add(s.api);
-            } else {
-                deadCount++;
-                deadApis.push(s.api);
-            }
-        } catch (err) {
-            deadCount++;
-            deadApis.push(s.api);
-        }
+    setSourceLatenciesState(latencies);
+    setSourceLatencies(latencies);
+    checkAbortRef.current = null;
+    setIsCheckingSources(false);
+    setCheckMode(null);
+
+    if (controller.signal.aborted) {
+      // 中断后不生成清理计划，避免用部分结果误删/禁用未检测的源
+      setCheckInterrupted(true);
+      setCheckProgress({ current: checkedCount, total, name: '检测已中断' });
+      return;
     }
 
     setMaintenanceStats({
         duplicates: duplicatesCount,
         dead: deadCount,
-        total: totalToMaintenace,
+        total,
         cleanedList: workingSources,
         deadApis: deadApis,
         duplicateApis: duplicateApis
     });
+    setCheckProgress({ current: total, total, name: '检测完成' });
+  };
+
+  // 单独测速：只探测当前可用源，采集延迟用于排序，可随时中断
+  const runLatencyTest = async () => {
+    if (isCheckingSources) return;
+    const targets = sources;
+    if (targets.length === 0) {
+      alert('当前没有可用源可供测速');
+      return;
+    }
+    const controller = new AbortController();
+    checkAbortRef.current = controller;
+    setIsCheckingSources(true);
+    setCheckMode('latency');
+    setCheckInterrupted(false);
+    setMaintenanceStats(null);
+    setCheckProgress({ current: 0, total: targets.length, name: '准备开始延迟测速...' });
+
+    const latencies: Record<string, number> = { ...sourceLatencies };
+    let done = 0;
+
+    for (const s of targets) {
+      if (controller.signal.aborted) break;
+      setCheckProgress({ current: done + 1, total: targets.length, name: `测速: ${s.name}` });
+      const linked = createLinkedSignal(controller, 6000);
+      try {
+        const { result, latency } = await probeSource(s, linked.signal);
+        linked.clear();
+        if (controller.signal.aborted) break;
+        latencies[s.api] = isHealthyResponse(result) ? latency : -1;
+      } catch (err) {
+        linked.clear();
+        if (controller.signal.aborted) break;
+        latencies[s.api] = -1;
+      }
+      done++;
+    }
+
+    setSourceLatenciesState(latencies);
+    setSourceLatencies(latencies);
+    checkAbortRef.current = null;
     setIsCheckingSources(false);
+    setCheckMode(null);
+
+    if (controller.signal.aborted) {
+      setCheckInterrupted(true);
+      setCheckProgress({ current: done, total: targets.length, name: '测速已中断' });
+    } else {
+      setCheckProgress({ current: targets.length, total: targets.length, name: '测速完成' });
+    }
   };
 
   const confirmCleanup = () => {
@@ -332,12 +534,66 @@ const Home: React.FC<ExtendedHomeProps> = ({
       alert(newState ? '加速播放已启用' : '加速播放已禁用');
   };
 
-  // --- 豆瓣代理设置逻辑 ---
+  // --- 豆瓣代理设置逻辑（本地自适应） ---
+  const refreshProxyStatus = async () => {
+    const resolution = await resolveDoubanProxy(true);
+    setProxyResolution(resolution);
+  };
+
+  useEffect(() => {
+    refreshProxyStatus();
+  }, [doubanProxyMode]);
+
+  const selectDoubanProxyMode = (mode: DoubanProxyMode) => {
+    setDoubanProxyModeState(mode);
+    setDoubanProxyConfig(mode, doubanProxyInput.trim());
+    clearDoubanProxyCache();
+    setProxyResolution(null);
+  };
+
   const saveDoubanProxy = () => {
-      const val = doubanProxyInput.trim() || DEFAULT_DOUBAN_PROXY;
-      setDoubanProxyUrl(val);
-      setDoubanProxyInput(val);
-      alert('豆瓣图片代理已更新');
+    const val = doubanProxyInput.trim();
+    setDoubanProxyConfig('custom', val);
+    setDoubanProxyModeState('custom');
+    clearDoubanProxyCache();
+    refreshProxyStatus();
+    alert(val ? '自定义豆瓣代理已保存' : '已设为直连（no-referrer）');
+  };
+
+  const resetDoubanProxy = () => {
+    setDoubanProxyConfig('auto', '');
+    setDoubanProxyModeState('auto');
+    setDoubanProxyInput('');
+    clearDoubanProxyCache();
+    refreshProxyStatus();
+    alert('已恢复本地自适应代理');
+  };
+
+  const testDoubanProxy = async () => {
+    if (testingProxy) return;
+    setTestingProxy(true);
+    try {
+      const resolution = await resolveDoubanProxy(true);
+      setProxyResolution(resolution);
+      if (resolution.kind === 'direct') {
+        alert('当前为直连模式（no-referrer），不经过代理。');
+        return;
+      }
+      const testImage = 'https://img9.doubanio.com/view/photo/s_ratio_poster/public/p480747492.webp';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      const res = await fetch(resolution.buildUrl(testImage), { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        alert(`代理测试成功：${resolution.label}`);
+      } else {
+        alert(`代理返回 HTTP ${res.status}：${resolution.label}（图片可能仍可通过直连加载）`);
+      }
+    } catch (e) {
+      alert('代理测试失败：未检测到可用代理，将自动降级为直连（no-referrer）');
+    } finally {
+      setTestingProxy(false);
+    }
   };
 
   // --- 预开下一集开关 ---
@@ -346,12 +602,6 @@ const Home: React.FC<ExtendedHomeProps> = ({
       setPreloadNext(next);
       setPreloadNextEnabled(next);
       alert(next ? '已开启预开下一集：播放时将在后台预加载后3集（每集约30秒）' : '已关闭预开下一集');
-  };
-
-  const resetDoubanProxy = () => {
-      setDoubanProxyUrl(DEFAULT_DOUBAN_PROXY);
-      setDoubanProxyInput(DEFAULT_DOUBAN_PROXY);
-      alert('已恢复默认代理');
   };
 
   const copyToClipboard = async (text: string) => {
@@ -664,20 +914,34 @@ const Home: React.FC<ExtendedHomeProps> = ({
         <section className="animate-fadeIn max-w-4xl mx-auto space-y-8 pb-10">
             {/* 核心源切换 */}
             <div className="bg-white dark:bg-slate-800 rounded-2xl p-6 border border-gray-200 dark:border-gray-700 shadow-sm">
-                <h3 className="text-lg font-bold dark:text-white mb-6 flex items-center space-x-2 border-b border-gray-100 dark:border-gray-700 pb-4">
-                    <Icon name="dns" className="text-blue-500" /><span>当前源切换</span>
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-6 border-b border-gray-100 dark:border-gray-700 pb-4">
+                    <h3 className="text-lg font-bold dark:text-white flex items-center space-x-2">
+                        <Icon name="dns" className="text-blue-500" /><span>当前源切换</span>
+                    </h3>
+                    <div className="flex items-center space-x-2">
+                        <span className="text-[11px] text-gray-400 hidden sm:inline">排序</span>
+                        <SortControl value={sourceSort} onChange={changeSourceSort} />
+                    </div>
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {sources.map((s, idx) => (
+                    {sortedSources.map((s, idx) => {
+                        const latencyLabel = getLatencyLabel(s.api);
+                        return (
                         <button 
                             key={idx}
                             onClick={() => onSourceChange(s)}
-                            className={`p-4 rounded-xl border text-sm font-bold flex items-center justify-between transition-all outline-none focus:ring-2 focus:ring-blue-500 ${currentSource.api === s.api ? 'bg-blue-600 border-blue-600 text-white shadow-lg shadow-blue-500/30' : 'bg-gray-50 dark:bg-slate-900 border-transparent text-gray-700 dark:text-gray-300 hover:border-blue-400'}`}
+                            className={`p-4 rounded-xl border text-sm font-bold flex items-center justify-between gap-2 transition-all outline-none focus:ring-2 focus:ring-blue-500 ${currentSource.api === s.api ? 'bg-blue-600 border-blue-600 text-white shadow-lg shadow-blue-500/30' : 'bg-gray-50 dark:bg-slate-900 border-transparent text-gray-700 dark:text-gray-300 hover:border-blue-400'}`}
                         >
                             <span className="truncate">{s.name}</span>
-                            {currentSource.api === s.api && <Icon name="check_circle" className="text-base" />}
+                            <span className="flex items-center space-x-1.5 flex-shrink-0">
+                                {latencyLabel && (
+                                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${currentSource.api === s.api ? 'bg-white/20 text-white' : getLatencyClass(s.api)}`}>{latencyLabel}</span>
+                                )}
+                                {currentSource.api === s.api && <Icon name="check_circle" className="text-base" />}
+                            </span>
                         </button>
-                    ))}
+                        );
+                    })}
                     <button 
                         onClick={() => setShowAddSource(true)}
                         className="p-4 rounded-xl border border-dashed border-gray-300 dark:border-gray-700 text-gray-400 hover:text-blue-500 hover:border-blue-500 transition-all flex items-center justify-center space-x-2 text-sm font-bold outline-none focus:ring-2 focus:ring-blue-500"
@@ -714,17 +978,35 @@ const Home: React.FC<ExtendedHomeProps> = ({
                 </div>
 
                 {/* 操作栏 */}
-                <div className="flex flex-wrap gap-3 mb-6">
+                <div className="flex flex-wrap gap-3 mb-4">
                     <button 
                         onClick={runSourceCheck} 
                         disabled={isCheckingSources}
                         className={`flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm transition-all shadow-sm ${isCheckingSources ? 'bg-gray-100 text-gray-400 cursor-not-allowed' : 'bg-blue-600 text-white hover:bg-blue-700'}`}
                     >
-                        {isCheckingSources ? <Icon name="sync" className="animate-spin" /> : <Icon name="health_and_safety" />}
-                        <span>{isCheckingSources ? '正在全量检测...' : '一键健康检测'}</span>
+                        {isCheckingSources && checkMode === 'check' ? <Icon name="sync" className="animate-spin" /> : <Icon name="health_and_safety" />}
+                        <span>{isCheckingSources && checkMode === 'check' ? '正在全量检测...' : '一键健康检测'}</span>
                     </button>
+
+                    {isCheckingSources ? (
+                        <button
+                            onClick={stopSourceCheck}
+                            className="flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm bg-red-600 text-white hover:bg-red-700 transition-all shadow-sm"
+                        >
+                            <Icon name="stop_circle" />
+                            <span>中断检测</span>
+                        </button>
+                    ) : (
+                        <button
+                            onClick={runLatencyTest}
+                            className="flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 transition-all"
+                        >
+                            <Icon name="speed" />
+                            <span>延迟测速</span>
+                        </button>
+                    )}
                     
-                    {maintenanceStats && (
+                    {maintenanceStats && !isCheckingSources && (
                         <button onClick={confirmCleanup} className="flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm bg-green-600 text-white hover:bg-green-700 transition-all shadow-sm animate-fadeIn">
                              <Icon name="cleaning_services" /><span>应用清理计划</span>
                         </button>
@@ -741,16 +1023,34 @@ const Home: React.FC<ExtendedHomeProps> = ({
                     )}
                 </div>
 
+                {/* 源排序：按延迟从低到高/从高到低，恢复默认即切换项顺序 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-5 px-3 py-2 bg-gray-50 dark:bg-slate-900/50 rounded-lg border border-gray-100 dark:border-gray-700">
+                    <div className="flex items-center space-x-2 text-[11px] text-gray-500 dark:text-gray-400">
+                        <Icon name="sort" className="text-sm text-blue-500" />
+                        <span>源排序</span>
+                        <span className="text-gray-400">（默认按源列表切换项顺序）</span>
+                    </div>
+                    <SortControl value={sourceSort} onChange={changeSourceSort} />
+                </div>
+
                 {/* 进度条 */}
                 {isCheckingSources && (
                      <div className="mb-6 bg-gray-100 dark:bg-slate-700 rounded-full h-4 overflow-hidden relative">
-                         <div className="h-full bg-blue-500 transition-all duration-300 relative overflow-hidden" style={{ width: `${(checkProgress.current / checkProgress.total) * 100}%` }}>
+                         <div className={`h-full transition-all duration-300 relative overflow-hidden ${checkMode === 'latency' ? 'bg-indigo-500' : 'bg-blue-500'}`} style={{ width: `${checkProgress.total > 0 ? (checkProgress.current / checkProgress.total) * 100 : 0}%` }}>
                               <div className="absolute inset-0 bg-white/20 animate-pulse"></div>
                          </div>
                          <div className="absolute inset-0 flex items-center justify-center text-[9px] font-bold text-gray-600 dark:text-gray-300">
                              {checkProgress.name} ({checkProgress.current}/{checkProgress.total})
                          </div>
                      </div>
+                )}
+
+                {checkInterrupted && !isCheckingSources && (
+                    <div className="mb-5 flex items-center space-x-2 px-4 py-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-300 text-xs font-bold">
+                        <Icon name="info" className="text-base" />
+                        <span>{checkProgress.name}（{checkProgress.current}/{checkProgress.total}）：已停止后续请求，未生成清理计划；已测得的延迟已保留。</span>
+                        <button onClick={() => setCheckInterrupted(false)} className="ml-auto hover:underline">关闭</button>
+                    </div>
                 )}
                 
                 {/* 列表头 */}
@@ -761,16 +1061,17 @@ const Home: React.FC<ExtendedHomeProps> = ({
                         </button>
                         <span>源名称</span>
                     </div>
-                    <div className="w-1/3 text-center">状态</div>
+                    <div className="w-1/3 text-center">状态 / 延迟</div>
                     <div className="w-1/3 text-right">操作</div>
                 </div>
 
                 {/* 源列表 */}
                 <div className="max-h-[500px] overflow-y-auto custom-scrollbar border border-gray-100 dark:border-gray-700 rounded-b-xl divide-y divide-gray-100 dark:divide-gray-700">
-                    {allSources.map((s, idx) => {
+                    {sortedAllSources.map((s, idx) => {
                         const isDisabled = getDisabledSourceApis().includes(s.api);
                         const isDead = maintenanceStats?.deadApis.includes(s.api);
                         const isDup = maintenanceStats?.duplicateApis.includes(s.api);
+                        const latencyLabel = getLatencyLabel(s.api);
                         
                         return (
                             <div key={idx} className={`flex items-center justify-between p-3 text-sm hover:bg-gray-50 dark:hover:bg-slate-700/50 transition-colors ${isDisabled ? 'opacity-60 bg-gray-50/50' : ''}`}>
@@ -795,7 +1096,8 @@ const Home: React.FC<ExtendedHomeProps> = ({
                                         </div>
                                     </div>
                                 </div>
-                                <div className="w-1/3 flex justify-center">
+                                <div className="w-1/3 flex flex-col items-center justify-center gap-1">
+                                     <div>
                                      {isDead ? (
                                          <span className="text-red-500 text-xs font-bold bg-red-50 px-2 py-1 rounded">失效</span>
                                      ) : isDup ? (
@@ -804,6 +1106,10 @@ const Home: React.FC<ExtendedHomeProps> = ({
                                          <span className="text-gray-400 text-xs font-bold bg-gray-100 px-2 py-1 rounded">已禁用</span>
                                      ) : (
                                          <span className="text-green-500 text-xs font-bold bg-green-50 px-2 py-1 rounded">正常</span>
+                                     )}
+                                     </div>
+                                     {latencyLabel && (
+                                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${getLatencyClass(s.api)}`}>{latencyLabel}</span>
                                      )}
                                 </div>
                                 <div className="w-1/3 flex justify-end items-center space-x-2">
@@ -854,21 +1160,47 @@ const Home: React.FC<ExtendedHomeProps> = ({
                     </div>
                 </div>
 
-                {/* 豆瓣代理配置 */}
+                {/* 豆瓣代理配置（本地自适应版） */}
                 <div className="bg-white dark:bg-slate-800 rounded-2xl p-6 border border-gray-200 dark:border-gray-700 shadow-sm">
-                    <h3 className="font-bold dark:text-white mb-4 flex items-center space-x-2"><Icon name="image" className="text-pink-500" /><span>豆瓣图片/API代理</span></h3>
+                    <h3 className="font-bold dark:text-white mb-4 flex items-center space-x-2"><Icon name="image" className="text-pink-500" /><span>豆瓣图片/API代理（本地版）</span></h3>
                     <div className="space-y-4">
                         <div>
-                            <label className="block text-xs font-bold text-gray-400 mb-1">代理服务地址</label>
-                            <div className="flex space-x-2">
-                                <input type="text" value={doubanProxyInput} onChange={e => setDoubanProxyInput(e.target.value)} placeholder="例如: https://api.example.com/proxy/" className="flex-1 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-pink-500" />
-                                <button onClick={saveDoubanProxy} className="px-3 py-2 bg-pink-500 text-white rounded-lg text-xs font-bold">保存</button>
-                            </div>
-                            <div className="flex justify-between items-center mt-2">
-                                <p className="text-[10px] text-gray-400">用于解决豆瓣图片403及API跨域问题。</p>
-                                <button onClick={resetDoubanProxy} className="text-[10px] text-blue-500 hover:underline">恢复默认</button>
+                            <label className="block text-xs font-bold text-gray-400 mb-2">代理模式</label>
+                            <div className="grid grid-cols-3 gap-2">
+                                {DOUBAN_PROXY_MODE_OPTIONS.map(opt => (
+                                    <button
+                                        key={opt.value}
+                                        onClick={() => selectDoubanProxyMode(opt.value)}
+                                        className={`flex items-center justify-center space-x-1 px-2 py-2 rounded-lg text-[11px] font-bold border transition-all ${doubanProxyMode === opt.value ? 'bg-pink-500 border-pink-500 text-white shadow-sm' : 'bg-gray-50 dark:bg-slate-900 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:border-pink-400'}`}
+                                    >
+                                        <Icon name={opt.icon} className="text-sm" />
+                                        <span>{opt.label}</span>
+                                    </button>
+                                ))}
                             </div>
                         </div>
+                        {doubanProxyMode === 'custom' && (
+                            <div>
+                                <label className="block text-xs font-bold text-gray-400 mb-1">自定义代理地址（支持 /api/proxy?url= 或前缀式）</label>
+                                <div className="flex space-x-2">
+                                    <input type="text" value={doubanProxyInput} onChange={e => setDoubanProxyInput(e.target.value)} placeholder="例如: http://192.168.1.10:3000/api/proxy?url=" className="flex-1 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-pink-500" />
+                                    <button onClick={saveDoubanProxy} className="px-3 py-2 bg-pink-500 text-white rounded-lg text-xs font-bold">保存</button>
+                                </div>
+                            </div>
+                        )}
+                        <div className="flex flex-wrap justify-between items-center gap-2 pt-1">
+                            <p className="text-[10px] text-gray-400 flex items-center space-x-1">
+                                <Icon name={proxyResolution?.kind === 'direct' ? 'cloud_off' : 'lan'} className="text-xs" />
+                                <span>当前识别：{proxyResolution ? proxyResolution.label : '检测中...'}</span>
+                            </p>
+                            <div className="flex items-center space-x-3">
+                                <button onClick={testDoubanProxy} disabled={testingProxy} className="text-[10px] text-pink-500 font-bold hover:underline disabled:opacity-50">{testingProxy ? '测试中...' : '测试代理'}</button>
+                                <button onClick={resetDoubanProxy} className="text-[10px] text-blue-500 hover:underline">恢复本地默认</button>
+                            </div>
+                        </div>
+                        <p className="text-[10px] text-gray-400 leading-relaxed">
+                            本地自适应会自动识别：网页部署用当前主机 /api/proxy；本地运行 <code className="bg-gray-100 dark:bg-slate-900 px-1 rounded">npm run proxy</code> 后自动探测 127.0.0.1:3000（局域网主机亦可访问）；均不可用时直连（no-referrer）。默认不再使用第三方 cfkua 节点。
+                        </p>
                     </div>
                 </div>
 

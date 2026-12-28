@@ -1,20 +1,18 @@
 
 import { Movie } from '../types';
 import { fetchViaProxy } from './api';
-import { getDoubanProxyUrl } from './storage';
+import { resolveDoubanProxy } from './proxy';
 
 // 内存缓存，避免重复请求
 const imageCache = new Map<string, string | null>();
 
-// 辅助函数：为豆瓣图片添加代理
-const wrapDoubanImage = (url: string) => {
+// 辅助函数：按自动识别的本地/主机代理包装豆瓣图片链接
+export const wrapDoubanImage = async (url: string): Promise<string> => {
     if (!url) return '';
-    const proxy = getDoubanProxyUrl();
-    // 仅处理 doubanio.com 且未被代理过的链接
-    if (url.includes('doubanio.com') && !url.startsWith(proxy)) {
-        return `${proxy}${url}`;
-    }
-    return url;
+    // 仅处理 doubanio.com 图片链接
+    if (!url.includes('doubanio.com')) return url;
+    const proxy = await resolveDoubanProxy();
+    return proxy.buildUrl(url);
 };
 
 /**
@@ -55,7 +53,7 @@ export const fetchTmdbImage = async (id: string): Promise<string | null> => {
 
                 if (entry && entry.poster && !entry.poster.includes('noposter')) {
                     // 图片结果应用代理
-                    return wrapDoubanImage(entry.poster);
+                    return await wrapDoubanImage(entry.poster);
                 }
             }
         } catch (e) {
@@ -93,14 +91,11 @@ export const fetchDoubanRecommend = async (type: 'movie' | 'tv', tag: string, pa
   
   let data: any = null;
 
-  // 策略 1: 优先尝试用户配置的 "豆瓣代理"
-  // 这解决了 fetchViaProxy 轮询到不支持 Referer 的公共代理导致 403 的问题
-  const userProxy = getDoubanProxyUrl();
-  if (userProxy) {
+  // 策略 1: 优先使用本地/同源或用户配置的代理（自带 Referer，解决 403 与跨域）
+  const proxy = await resolveDoubanProxy();
+  if (proxy.kind !== 'direct') {
       try {
-          // 简单的拼接：用户代理通常是 https://api.yangzirui.com/proxy/ 这种格式
-          const proxyUrl = `${userProxy}${targetUrl}`;
-          
+          const proxyUrl = proxy.buildUrl(targetUrl);
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 8000); // 8秒超时
           const res = await fetch(proxyUrl, { signal: controller.signal });
@@ -113,7 +108,7 @@ export const fetchDoubanRecommend = async (type: 'movie' | 'tv', tag: string, pa
               }
           }
       } catch (e) {
-          // 用户代理失败，静默失败，进入策略 2
+          // 本地代理失败，静默回退到策略 2
       }
   }
 
@@ -137,8 +132,8 @@ export const fetchDoubanRecommend = async (type: 'movie' | 'tv', tag: string, pa
         let cover = item.cover || '';
         if (cover) {
             cover = cover.replace('s_ratio_poster', 'l_ratio_poster');
-            // 列表缩略图应用代理
-            cover = wrapDoubanImage(cover);
+            // 列表缩略图应用代理（复用上面已解析的代理）
+            if (cover.includes('doubanio.com')) cover = proxy.buildUrl(cover);
         }
 
         return {
