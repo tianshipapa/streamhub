@@ -2,7 +2,7 @@
 import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { ViewState, Movie, PlayerProps, Source } from '../types';
 import { Icon } from '../components/Icon';
-import { fetchVideoDetails, parsePlayUrl, searchVideos } from '../utils/api';
+import { fetchVideoDetails, fetchViaProxy, parsePlayUrl, searchVideos } from '../utils/api';
 import { getMovieProgress, updateHistoryProgress, addToHistory, isFavorite, toggleFavorite, getAccelerationConfig, getSkipConfig, setSkipConfig, getPreloadNextEnabled, PRELOAD_NEXT_ENABLED_KEY, SkipConfig } from '../utils/storage';
 
 declare global {
@@ -94,89 +94,235 @@ const waitForGlobal = async (key: 'Artplayer' | 'Hls', timeout = 10000): Promise
     return false;
 };
 
-const fetchAndCleanM3u8 = async (url: string, depth = 0): Promise<{ content: string; removedCount: number; log: string }> => {
-    if (depth > 3) throw new Error("Redirect loop detected");
-    const toAbsolute = (p: string, b: string) => { try { return new URL(p, b).href; } catch(e) { return p; } };
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
+// 系统亮度调节（Screen Brightness API）：仅在可写环境下生效，否则降级为视频滤镜亮度
+const MIN_SYSTEM_BRIGHTNESS = 0.05;
+const getScreenBrightness = (): number | null => {
     try {
-        const response = await fetch(url, { signal: controller.signal });
-        clearTimeout(timeoutId);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const originalContent = await response.text();
-        const lines = originalContent.split(/\r?\n/);
+        const v = (window.screen as any)?.brightness;
+        return typeof v === 'number' && !isNaN(v) ? v : null;
+    } catch (e) { return null; }
+};
+const setScreenBrightness = (value: number): boolean => {
+    try {
+        const scr = window.screen as any;
+        if (!scr || typeof scr.brightness !== 'number') return false;
+        const target = Math.min(1, Math.max(MIN_SYSTEM_BRIGHTNESS, value));
+        scr.brightness = target;
+        return Math.abs(scr.brightness - target) < 0.02;
+    } catch (e) { return false; }
+};
 
-        if (originalContent.includes('#EXT-X-STREAM-INF')) {
-            let bestUrl = null;
-            let maxBandwidth = -1;
-            for (let i = 0; i < lines.length; i++) {
-                if (lines[i].includes('#EXT-X-STREAM-INF')) {
-                    const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/);
-                    const bandwidth = bwMatch ? parseInt(bwMatch[1]) : 0;
-                    let j = i + 1;
-                    while (j < lines.length) {
-                        const nextLine = lines[j].trim();
-                        if (nextLine && !nextLine.startsWith('#')) {
-                            if (bandwidth > maxBandwidth) { maxBandwidth = bandwidth; bestUrl = nextLine; } 
-                            else if (!bestUrl) { bestUrl = nextLine; }
-                            break;
-                        }
-                        j++;
-                    }
-                }
-            }
-            if (bestUrl) return fetchAndCleanM3u8(toAbsolute(bestUrl, url), depth + 1);
-        }
+// 常见切片广告 CDN 子域与路径关键词（按边界匹配，避免误伤 load/upload 等正常路径）
+const AD_HOST_PATTERN = /(?:^|\.)(?:ad(?:s|v|vert|net|server|push|service|x)?\d*|guanggao|gg)\./i;
+const AD_PATH_PATTERN = /(?:^|[/\-_.])(?:ads?|adv|advert(?:isement|ising)?|guanggao|gg|promo|commercial|sponsor|adserver)(?:$|[/\-_.])/i;
 
-        const segments: { idx: number; fp: string }[] = [];
-        const fingerprintCounts: Record<string, number> = {};
-        lines.forEach((line, idx) => {
-            const trimmed = line.trim();
-            if(!trimmed || trimmed.startsWith('#')) return;
-            const absUrl = toAbsolute(trimmed, url);
-            let u; try { u = new URL(absUrl); } catch(e) { return; }
-            const pathParts = u.pathname.split('/'); pathParts.pop(); 
-            const fp = `${u.hostname}|${pathParts.join('/')}`;
-            if(!fingerprintCounts[fp]) fingerprintCounts[fp] = 0;
-            fingerprintCounts[fp]++;
-            segments.push({ idx, fp });
-        });
-        
-        let dominantFp = '', maxC = 0;
-        for(const [fp, c] of Object.entries(fingerprintCounts)) { if(c > maxC) { maxC = c; dominantFp = fp; } }
-        if(segments.length === 0 || (maxC / segments.length) < 0.4) return { content: originalContent, removedCount: 0, log: '未清洗' };
+const toAbsoluteUrl = (p: string, b: string) => { try { return new URL(p, b).href; } catch (e) { return p; } };
+const getTagUri = (line: string) => { const m = line.match(/URI="([^"]+)"/); return m ? m[1] : ''; };
 
-        const linesToRemove = new Set<number>();
-        segments.forEach(seg => {
-            if(seg.fp !== dominantFp) {
-                linesToRemove.add(seg.idx);
-                let j = seg.idx - 1;
-                while(j >= 0) {
-                    const l = lines[j].trim();
-                    if(l.startsWith('#EXTINF') || l.startsWith('#EXT-X-BYTERANGE') || l.startsWith('#EXT-X-KEY') || l.startsWith('#EXT-X-DISCONTINUITY')) { linesToRemove.add(j); j--; } 
-                    else if (!l.startsWith('#EXT') && l.startsWith('#')) j--; 
-                    else if (l === '') j--; else break;
-                }
-            }
-        });
+interface PlaylistSeg {
+    lineIdx: number;
+    fp: string;
+    tagLines: number[];
+    duration: number;
+    discontinuity: boolean;
+    keyUri: string;
+    mapUri: string;
+    isAdUrl: boolean;
+}
 
-        const newLines: string[] = [];
-        lines.forEach((line, idx) => {
-            if(linesToRemove.has(idx)) return;
-            let content = line.trim();
-            if(!content) return;
-            if(content.startsWith('#')) {
-                if(content.startsWith('#EXT-X-KEY') && content.includes('URI="')) {
-                    content = content.replace(/URI="([^"]+)"/, (m, p1) => `URI="${toAbsolute(p1, url)}"`);
-                }
-                newLines.push(content);
-            } else newLines.push(toAbsolute(content, url));
-        });
-        return { content: newLines.join('\n'), removedCount: segments.length - maxC, log: `已移除 ${segments.length - maxC} 分片` };
-    } catch(e) {
-        clearTimeout(timeoutId);
-        throw e;
+/**
+ * 清洗 media playlist：综合「异类主机/目录指纹 + 广告路径关键词 + #EXT-X-DISCONTINUITY 插入短段」识别切片广告。
+ * 仅移除广告分片的 URI / #EXTINF / #EXT-X-BYTERANGE 及其专属 KEY/MAP，保留全局头与 DISCONTINUITY 边界，避免破坏正片解码。
+ */
+const cleanM3u8Content = (originalContent: string, baseUrl: string): { content: string; removedCount: number; log: string } => {
+    if (!originalContent || !originalContent.includes('#EXTM3U') || originalContent.includes('#EXT-X-STREAM-INF')) {
+        return { content: originalContent, removedCount: 0, log: '未清洗' };
     }
+    const lines = originalContent.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const segs: PlaylistSeg[] = [];
+    let pendingTagLines: number[] = [];
+    let currentKeyUri = '';
+    let currentMapUri = '';
+    let endListLine = -1;
+
+    lines.forEach((raw, idx) => {
+        if (raw.startsWith('#')) {
+            if (raw === '#EXT-X-ENDLIST') { endListLine = idx; return; }
+            pendingTagLines.push(idx);
+            return;
+        }
+        const absUrl = toAbsoluteUrl(raw, baseUrl);
+        let u: URL | null = null;
+        try { u = new URL(absUrl); } catch (e) { pendingTagLines = []; return; }
+        const dirParts = u.pathname.split('/'); dirParts.pop();
+        const fp = `${u.hostname}|${dirParts.join('/')}`;
+        const tags = pendingTagLines.map(i => lines[i]);
+        const extinfLine = tags.find(t => t.startsWith('#EXTINF:'));
+        const duration = extinfLine ? (parseFloat(extinfLine.slice(8).split(',')[0]) || 0) : 0;
+        const keyLine = tags.find(t => t.startsWith('#EXT-X-KEY'));
+        const mapLine = tags.find(t => t.startsWith('#EXT-X-MAP'));
+        if (keyLine) currentKeyUri = getTagUri(keyLine) ? toAbsoluteUrl(getTagUri(keyLine), baseUrl) : '';
+        if (mapLine) currentMapUri = getTagUri(mapLine) ? toAbsoluteUrl(getTagUri(mapLine), baseUrl) : '';
+        segs.push({
+            lineIdx: idx,
+            fp,
+            tagLines: pendingTagLines,
+            duration,
+            discontinuity: tags.some(t => t.startsWith('#EXT-X-DISCONTINUITY')),
+            keyUri: currentKeyUri,
+            mapUri: currentMapUri,
+            isAdUrl: AD_HOST_PATTERN.test(u.hostname) || AD_PATH_PATTERN.test(`${u.pathname}${u.search}`)
+        });
+        pendingTagLines = [];
+    });
+
+    if (segs.length === 0) return { content: originalContent, removedCount: 0, log: '未清洗' };
+
+    // 信号 1：异类主机/目录指纹；信号 2：明确广告 URL
+    const fpCounts: Record<string, number> = {};
+    segs.forEach(s => { fpCounts[s.fp] = (fpCounts[s.fp] || 0) + 1; });
+    let dominantFp = '', maxFpCount = 0;
+    for (const [fp, c] of Object.entries(fpCounts)) { if (c > maxFpCount) { maxFpCount = c; dominantFp = fp; } }
+    const hasDominant = maxFpCount / segs.length >= 0.4;
+
+    const adIds = new Set<number>();
+    segs.forEach((s, i) => {
+        if (s.isAdUrl || (hasDominant && s.fp !== dominantFp)) adIds.add(i);
+    });
+
+    // 信号 3：#EXT-X-DISCONTINUITY 划分出的短插入段（同目录广告也能识别）
+    const blocks: number[][] = [];
+    segs.forEach((s, i) => {
+        if (s.discontinuity || blocks.length === 0) blocks.push([]);
+        blocks[blocks.length - 1].push(i);
+    });
+    if (blocks.length > 1) {
+        const totalDuration = segs.reduce((sum, s) => sum + s.duration, 0) || 1;
+        const blockDuration = (ids: number[]) => ids.reduce((sum, i) => sum + segs[i].duration, 0);
+        const blockFp = (ids: number[]) => {
+            const counts: Record<string, number> = {};
+            ids.forEach(i => { const fp = segs[i].fp; counts[fp] = (counts[fp] || 0) + 1; });
+            return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+        };
+        const mainBlock = blocks.reduce((best, cur) => blockDuration(cur) > blockDuration(best) ? cur : best, blocks[0]);
+        const mainFp = blockFp(mainBlock);
+        const mainKey = mainBlock.map(i => segs[i].keyUri).find(Boolean) || '';
+        const mainMap = mainBlock.map(i => segs[i].mapUri).find(Boolean) || '';
+        const maxAdDuration = Math.min(120, Math.max(15, totalDuration * 0.25));
+        blocks.forEach(ids => {
+            if (ids === mainBlock) return;
+            if (blockDuration(ids) > maxAdDuration) return;
+            const key = ids.map(i => segs[i].keyUri).find(Boolean) || '';
+            const map = ids.map(i => segs[i].mapUri).find(Boolean) || '';
+            const suspicious = blockFp(ids) !== mainFp
+                || ids.some(i => segs[i].isAdUrl)
+                || (!!mainKey && !!key && key !== mainKey)
+                || (!!mainMap && !!map && map !== mainMap);
+            if (suspicious) ids.forEach(i => adIds.add(i));
+        });
+    }
+
+    if (adIds.size === 0) return { content: originalContent, removedCount: 0, log: '未清洗' };
+
+    const removeLines = new Set<number>();
+    adIds.forEach(i => {
+        const s = segs[i];
+        removeLines.add(s.lineIdx);
+        s.tagLines.forEach(li => {
+            const t = lines[li];
+            if (t.startsWith('#EXTINF:') || t.startsWith('#EXT-X-BYTERANGE')
+                || t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP')) removeLines.add(li);
+        });
+    });
+
+    const output: string[] = [];
+    lines.forEach((raw, idx) => {
+        if (removeLines.has(idx)) return;
+        if (idx === endListLine) { output.push('#EXT-X-ENDLIST'); return; }
+        if (raw.startsWith('#')) {
+            output.push(raw.replace(/URI="([^"]+)"/, (m, p1) => `URI="${toAbsoluteUrl(p1, baseUrl)}"`));
+        } else output.push(toAbsoluteUrl(raw, baseUrl));
+    });
+    return { content: output.join('\n'), removedCount: adIds.size, log: `已移除 ${adIds.size} 个广告分片` };
+};
+
+/** 抓取 m3u8 文本：直连优先，CORS/网络失败自动回退项目代理链 */
+const fetchPlaylistText = async (url: string): Promise<string> => {
+    const directController = new AbortController();
+    const directTimer = setTimeout(() => directController.abort(), 6000);
+    try {
+        const res = await fetch(url, { signal: directController.signal });
+        if (res.ok) {
+            const text = await res.text();
+            if (text.includes('#EXTM3U')) return text;
+        }
+    } catch (e) {} finally { clearTimeout(directTimer); }
+
+    const proxyController = new AbortController();
+    const proxyTimer = setTimeout(() => proxyController.abort(), 10000);
+    try {
+        const text = await fetchViaProxy(url, proxyController.signal);
+        if (text && text.includes('#EXTM3U')) return text;
+    } finally { clearTimeout(proxyTimer); }
+    throw new Error('无法获取 m3u8 播放列表');
+};
+
+const fetchAndCleanM3u8 = async (url: string, depth = 0): Promise<{ content: string; removedCount: number; log: string }> => {
+    if (depth > 3) throw new Error('Redirect loop detected');
+    const content = await fetchPlaylistText(url);
+    const lines = content.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+    if (lines.some(l => l.includes('#EXT-X-STREAM-INF'))) {
+        let bestUrl = '';
+        let maxBandwidth = -1;
+        for (let i = 0; i < lines.length; i++) {
+            if (!lines[i].includes('#EXT-X-STREAM-INF')) continue;
+            const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/);
+            const bandwidth = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+            for (let j = i + 1; j < lines.length; j++) {
+                const nextLine = lines[j];
+                if (!nextLine.startsWith('#')) {
+                    const absUrl = toAbsoluteUrl(nextLine, url);
+                    let isAdVariant = false;
+                    try {
+                        const u = new URL(absUrl);
+                        isAdVariant = AD_HOST_PATTERN.test(u.hostname) || AD_PATH_PATTERN.test(`${u.pathname}${u.search}`);
+                    } catch (e) {}
+                    if (!isAdVariant && bandwidth > maxBandwidth) { maxBandwidth = bandwidth; bestUrl = absUrl; }
+                    break;
+                }
+            }
+        }
+        if (bestUrl) return fetchAndCleanM3u8(bestUrl, depth + 1);
+    }
+    return cleanM3u8Content(content, url);
+};
+
+/** Hls.js 播放列表加载器：每次加载 master/子 playlist 都清洗，兜底静态清洗遗漏与运行期刷新的广告 */
+const createCleanPlaylistLoader = (isEnabled: () => boolean) => {
+    const BaseLoader = (window as any).Hls?.DefaultConfig?.pLoader || (window as any).Hls?.DefaultConfig?.loader;
+    if (!BaseLoader) return undefined;
+    return class CleanPlaylistLoader extends BaseLoader {
+        load(context: any, config: any, callbacks: any) {
+            if (!isEnabled() || context?.responseType !== 'text' || !context?.url || context.url.startsWith('blob:')) {
+                return super.load(context, config, callbacks);
+            }
+            const wrapped = {
+                ...callbacks,
+                onSuccess: (response: any, stats: any, ctx: any, details: any) => {
+                    try {
+                        const data = response?.data;
+                        if (typeof data === 'string' && data.includes('#EXTM3U')) {
+                            const cleaned = cleanM3u8Content(data, ctx?.url || context.url);
+                            if (cleaned.removedCount > 0) response = { ...response, data: cleaned.content };
+                        }
+                    } catch (e) {}
+                    return callbacks.onSuccess(response, stats, ctx, details);
+                }
+            };
+            return super.load(context, config, wrapped);
+        }
+    };
 };
 
 const getButtonHtml = (label: string, time: number, isActive: boolean, color: string) => {
@@ -277,6 +423,28 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
   const [hasStartedSearch, setHasStartedSearch] = useState(false);
   const [isDescExpanded, setIsDescExpanded] = useState(false);
   const [enableAdBlock, setEnableAdBlock] = useState(true);
+  const enableAdBlockRef = useRef(enableAdBlock);
+  useEffect(() => { enableAdBlockRef.current = enableAdBlock; }, [enableAdBlock]);
+
+  // 亮度属于临时调整：退出播放器 / 页面隐藏 / 关闭页面时恢复原始系统亮度
+  useEffect(() => {
+      const restore = () => {
+          if (originalSystemBrightnessRef.current !== null) {
+              setScreenBrightness(originalSystemBrightnessRef.current);
+              originalSystemBrightnessRef.current = null;
+          }
+      };
+      const onVisibility = () => { if (document.visibilityState === 'hidden') restore(); };
+      window.addEventListener('pagehide', restore);
+      window.addEventListener('beforeunload', restore);
+      document.addEventListener('visibilitychange', onVisibility);
+      return () => {
+          restore();
+          window.removeEventListener('pagehide', restore);
+          window.removeEventListener('beforeunload', restore);
+          document.removeEventListener('visibilitychange', onVisibility);
+      };
+  }, []);
   const [upscaleLevel, setUpscaleLevel] = useState<UpscaleLevel>('off');
   const [showCastModal, setShowCastModal] = useState(false);
   const [castSearching, setCastSearching] = useState(false);
@@ -311,10 +479,12 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
   const isWebFullscreenRef = useRef<boolean>(false);
   const playbackRateRef = useRef<number>(1);
   const brightnessRef = useRef<number>(1);
+  const originalSystemBrightnessRef = useRef<number | null>(null);
   const swipeRef = useRef({
       startX: 0,
       startY: 0,
       startVal: 0,
+      axisChecked: false,
       type: null as 'brightness' | 'volume' | null
   });
   
@@ -328,6 +498,8 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
   const favoriteButtonRef = useRef<HTMLButtonElement>(null);
   const accButtonRef = useRef<HTMLButtonElement>(null);
   const sourceListRef = useRef<HTMLDivElement>(null);
+  const sectionTabsRef = useRef<HTMLDivElement | null>(null);
+  const sectionButtonsRef = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     playListRef.current = playList;
@@ -372,6 +544,29 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
         }
     }
   }, [currentUrl, playList]);
+
+  // 选中分段变化时自动滚到可见区域，保证长列表后面的分段也能被移动选中
+  useEffect(() => {
+    const btn = sectionButtonsRef.current[currentSectionIndex];
+    if (btn && btn.scrollIntoView) {
+        btn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    }
+  }, [currentSectionIndex, episodeSections.length]);
+
+  // 鼠标纵向滚轮映射到分段条横向滚动，方便鼠标端快速浏览后面的分段
+  useEffect(() => {
+    const el = sectionTabsRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+        if (el.scrollWidth <= el.clientWidth) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+            e.preventDefault();
+            el.scrollLeft += e.deltaY;
+        }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [episodeSections.length]);
 
   const safeShowNotice = (msg: string) => {
     if (artRef.current?.notice) {
@@ -743,57 +938,121 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
         art.video.classList.add(`anime4k-${upscaleLevel}`);
     }
 
-    art.events.proxy(art.template.$container, 'touchstart', (e: TouchEvent) => {
-        if (!art.fullscreen && !art.fullscreenWeb) return;
-        if (e.touches.length !== 1) return;
-        
-        const { clientX, clientY } = e.touches[0];
-        const { width, height } = art.template.$container.getBoundingClientRect();
-        
-        const EDGE_MARGIN = 50; 
-        if (clientY > height - EDGE_MARGIN) return; 
-        if (clientY < EDGE_MARGIN) return;
+    // 同一播放器实例可能多次触发 ready，手势只绑定一次
+    if ((art as any).__swipeGestureBound) return;
+    (art as any).__swipeGestureBound = true;
 
+    const container: HTMLElement = art.template.$container;
+    const getEnhanceFilter = () => {
+        const cls = ['anime4k-low', 'anime4k-medium', 'anime4k-high']
+            .find(c => art.video?.classList?.contains(c));
+        return cls ? `url(#${cls})` : '';
+    };
+
+    const applyBrightness = (value: number) => {
+        const clamped = Math.min(Math.max(value, 0), 1);
+        const current = getScreenBrightness();
+        if (originalSystemBrightnessRef.current === null && current !== null) {
+            originalSystemBrightnessRef.current = current;
+        }
+        let systemApplied = false;
+        if (current !== null) {
+            const target = MIN_SYSTEM_BRIGHTNESS + clamped * (1 - MIN_SYSTEM_BRIGHTNESS);
+            systemApplied = setScreenBrightness(target);
+        }
+        const enhance = getEnhanceFilter();
+        if (systemApplied) {
+            // 系统亮度生效时不再叠加视频滤镜，避免重复变暗
+            if (art.video) art.video.style.filter = enhance;
+        } else if (art.video) {
+            // 系统亮度不可写（如桌面浏览器）时降级为视频画面亮度
+            const visual = Math.max(0.25, clamped);
+            art.video.style.filter = `${enhance} brightness(${visual})`.trim();
+            brightnessRef.current = clamped;
+            return visual;
+        }
+        brightnessRef.current = clamped;
+        return clamped;
+    };
+
+    const isInteractiveTarget = (target: EventTarget | null) => {
+        const el = target as HTMLElement | null;
+        return !!el?.closest?.('.art-controls, .art-ep-layer-box, .art-setting, .art-menu, .art-contextmenu, button, input');
+    };
+
+    const beginSwipe = (clientX: number, clientY: number, target: EventTarget | null) => {
+        if (isInteractiveTarget(target)) return;
+        const { width, height } = container.getBoundingClientRect();
+        const EDGE_MARGIN = 50;
+        if (clientY > height - EDGE_MARGIN || clientY < EDGE_MARGIN) return;
         swipeRef.current.startX = clientX;
         swipeRef.current.startY = clientY;
-        
+        swipeRef.current.axisChecked = false;
         if (clientX < width / 2) {
             swipeRef.current.type = 'brightness';
-            swipeRef.current.startVal = brightnessRef.current;
+            const current = getScreenBrightness();
+            swipeRef.current.startVal = current !== null
+                ? Math.min(1, Math.max(0, (current - MIN_SYSTEM_BRIGHTNESS) / (1 - MIN_SYSTEM_BRIGHTNESS)))
+                : brightnessRef.current;
         } else {
             swipeRef.current.type = 'volume';
-            swipeRef.current.startVal = art.volume;
+            swipeRef.current.startVal = art.muted ? 0 : art.volume;
         }
-    });
+    };
 
-    art.events.proxy(art.template.$container, 'touchmove', (e: TouchEvent) => {
-        if (!swipeRef.current.type) return;
-        if (!art.fullscreen && !art.fullscreenWeb) return;
-        
-        e.preventDefault(); 
-        
-        const { clientY } = e.touches[0];
-        const deltaY = swipeRef.current.startY - clientY;
-        const { height } = art.template.$container.getBoundingClientRect();
-        
-        const percent = deltaY / (height / 2);
-        
-        let newVal = swipeRef.current.startVal + percent;
-        newVal = Math.min(Math.max(newVal, 0), 1);
-        
-        if (swipeRef.current.type === 'brightness') {
-            brightnessRef.current = newVal;
-            art.video.style.filter = `brightness(${newVal})`;
-            art.notice.show = `亮度: ${Math.round(newVal * 100)}%`;
+    const moveSwipe = (clientX: number, clientY: number, prevent?: () => void) => {
+        const sw = swipeRef.current;
+        if (!sw.type) return;
+        const { height } = container.getBoundingClientRect();
+        const deltaY = sw.startY - clientY;
+        const deltaX = sw.startX - clientX;
+        if (!sw.axisChecked) {
+            // 横向滑动交给播放器内置进度手势，避免亮度/音量提示抢占进度条
+            if (Math.abs(deltaX) > Math.abs(deltaY)) { sw.type = null; return; }
+            if (Math.abs(deltaY) < 6) return;
+            sw.axisChecked = true;
+        }
+        const newVal = Math.min(Math.max(sw.startVal + deltaY / (height / 2), 0), 1);
+        if (sw.type === 'brightness') {
+            const applied = applyBrightness(newVal);
+            if (art.notice) art.notice.show = `亮度: ${Math.round(applied * 100)}%`;
         } else {
+            if (art.muted) art.muted = false;
             art.volume = newVal;
-            art.notice.show = `音量: ${Math.round(newVal * 100)}%`;
+            if (art.notice) art.notice.show = `音量: ${Math.round(newVal * 100)}%`;
         }
-    });
+        prevent?.();
+    };
 
-    art.events.proxy(art.template.$container, 'touchend', () => {
+    const endSwipe = () => {
         swipeRef.current.type = null;
+        swipeRef.current.axisChecked = false;
+    };
+
+    // 触摸滑动：全屏与非全屏均可，左半屏亮度、右半屏音量
+    art.events.proxy(container, 'touchstart', (e: TouchEvent) => {
+        if (e.touches.length !== 1) return;
+        beginSwipe(e.touches[0].clientX, e.touches[0].clientY, e.target);
     });
+    art.events.proxy(container, 'touchmove', (e: TouchEvent) => {
+        if (!swipeRef.current.type || e.touches.length !== 1) return;
+        const before = swipeRef.current.type;
+        moveSwipe(e.touches[0].clientX, e.touches[0].clientY);
+        if (swipeRef.current.type === before) e.preventDefault();
+    });
+    art.events.proxy(container, 'touchend', endSwipe);
+    art.events.proxy(container, 'touchcancel', endSwipe);
+
+    // 鼠标上下拖拽：PC / 电视端鼠标同样可调节
+    art.events.proxy(container, 'mousedown', (e: MouseEvent) => {
+        if (e.button !== 0) return;
+        beginSwipe(e.clientX, e.clientY, e.target);
+    });
+    art.events.proxy(document, 'mousemove', (e: MouseEvent) => {
+        if (!swipeRef.current.type) return;
+        moveSwipe(e.clientX, e.clientY, () => e.preventDefault());
+    });
+    art.events.proxy(document, 'mouseup', endSwipe);
   };
 
   const handleControlKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -874,14 +1133,22 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
     }
   };
 
+  const focusCurrentSection = () => {
+      if (episodeSections.length > 0) {
+          const btn = sectionButtonsRef.current[currentSectionIndex] || sectionButtonsRef.current[0];
+          if (btn) {
+              btn.scrollIntoView?.({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+              btn.focus();
+              return true;
+          }
+      }
+      return false;
+  };
+
   const handleAccButtonKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'ArrowDown') {
         e.preventDefault();
-        const firstSection = document.querySelector('.bg-white .flex.space-x-2 button') as HTMLElement;
-        if (firstSection) {
-            firstSection.focus();
-            return;
-        }
+        if (focusCurrentSection()) return;
         const firstEp = document.querySelector('.bg-white .art-ep-list .art-ep-item') as HTMLElement;
         if (firstEp) firstEp.focus();
     } else if (e.key === 'ArrowLeft') {
@@ -891,8 +1158,19 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
     }
   };
 
-  const handleSectionTabKeyDown = (e: React.KeyboardEvent) => {
-      if (e.key === 'ArrowUp') {
+  const handleSectionTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          const nextIdx = idx + (e.key === 'ArrowRight' ? 1 : -1);
+          if (nextIdx >= 0 && nextIdx < episodeSections.length) {
+              setCurrentSectionIndex(nextIdx);
+              const btn = sectionButtonsRef.current[nextIdx];
+              if (btn) {
+                  btn.scrollIntoView?.({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+                  btn.focus();
+              }
+          }
+      } else if (e.key === 'ArrowUp') {
           e.preventDefault();
           accButtonRef.current?.focus();
       } else if (e.key === 'ArrowDown') {
@@ -906,13 +1184,7 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
       if (e.key === 'ArrowUp') {
           if (index < 5) {
                e.preventDefault();
-               if (episodeSections.length > 0) {
-                   const activeSection = document.querySelector('.bg-white .flex.space-x-2 button.bg-blue-600') as HTMLElement;
-                   const firstSection = document.querySelector('.bg-white .flex.space-x-2 button') as HTMLElement;
-                   (activeSection || firstSection)?.focus();
-               } else {
-                   accButtonRef.current?.focus();
-               }
+               if (!focusCurrentSection()) accButtonRef.current?.focus();
           }
       }
   };
@@ -1046,7 +1318,11 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
               m3u8: function (video: HTMLVideoElement, mediaUrl: string, artInstance: any) {
                   const preloadMode = holder.flags.preload;
                   if (window.Hls && window.Hls.isSupported()) {
-                      const hls = new window.Hls(preloadMode ? PRELOAD_HLS_CONFIG : HLS_CONFIG);
+                      const cleanLoader = enableAdBlockRef.current ? createCleanPlaylistLoader(() => enableAdBlockRef.current) : undefined;
+                      const hls = new window.Hls({
+                          ...(preloadMode ? PRELOAD_HLS_CONFIG : HLS_CONFIG),
+                          ...(cleanLoader ? { pLoader: cleanLoader } : {})
+                      });
                       hls.loadSource(mediaUrl);
                       hls.attachMedia(video);
                       artInstance.hls = hls;
@@ -1622,8 +1898,19 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
         @keyframes art-spin { to { transform: rotate(360deg); } }
         @keyframes ring-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.6; transform: scale(1.1); } }
         
+        .ep-section-scroll { scrollbar-width: thin; scrollbar-color: #94a3b8 transparent; }
+        .ep-section-scroll::-webkit-scrollbar { height: 6px; }
+        .ep-section-scroll::-webkit-scrollbar-track { background: rgba(148, 163, 184, 0.15); border-radius: 999px; }
+        .ep-section-scroll::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 999px; }
+        .ep-section-scroll::-webkit-scrollbar-thumb:hover { background: #64748b; }
+        .dark .ep-section-scroll { scrollbar-color: #64748b transparent; }
+        .dark .ep-section-scroll::-webkit-scrollbar-thumb { background: #64748b; }
+
         .art-ep-layer-box { display: flex !important; flex-direction: column; }
         .art-ep-tabs { display: flex; overflow-x: auto; padding-bottom: 6px; margin-bottom: 8px; flex-shrink: 0; white-space: nowrap; scroll-behavior: smooth; }
+        .art-ep-tabs::-webkit-scrollbar { height: 6px; }
+        .art-ep-tabs::-webkit-scrollbar-track { background: rgba(255,255,255,0.1); border-radius: 999px; }
+        .art-ep-tabs::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.45); border-radius: 999px; }
         .art-ep-tab { cursor: pointer; padding: 2px 8px; border-radius: 4px; font-size: 12px; background: rgba(255,255,255,0.1); color: #aaa; transition: all 0.2s; margin-right: 6px; }
         .art-ep-tab.active { background: #2196F3; color: white; }
         .art-ep-list { display: flex; flex-wrap: wrap; overflow-y: auto; flex: 1; min-height: 0; padding-right: 4px; align-content: start; }
@@ -1877,12 +2164,17 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
                 </div>
                 <p className="text-[9px] text-gray-400 mb-4 flex-shrink-0">{playList.length} 个视频内容</p>
                 {episodeSections.length > 0 && (
-                    <div className="flex space-x-2 overflow-x-auto pb-3 mb-3 hide-scrollbar flex-shrink-0">
+                    <div 
+                        ref={sectionTabsRef}
+                        title="左右滚动或使用方向键 ← → 切换分段"
+                        className="flex space-x-2 overflow-x-auto pb-3 mb-3 ep-section-scroll flex-shrink-0"
+                    >
                         {episodeSections.map((sec, idx) => (
                             <button 
                                 key={idx} 
+                                ref={(el) => { sectionButtonsRef.current[idx] = el; }}
                                 onClick={() => setCurrentSectionIndex(idx)} 
-                                onKeyDown={handleSectionTabKeyDown}
+                                onKeyDown={(e) => handleSectionTabKeyDown(e, idx)}
                                 className={`flex-shrink-0 px-3 py-1 rounded-full text-[10px] font-bold transition-all border outline-none focus:ring-2 focus:ring-blue-400 ${currentSectionIndex === idx ? 'bg-blue-600 border-blue-600 text-white' : 'bg-gray-50 dark:bg-slate-900 border-gray-200 dark:border-gray-700 text-gray-500'}`}
                             >
                                 {sec.label}
