@@ -267,163 +267,163 @@ const DEFAULT_SOURCES = [
   {
     "key": "茅台资源站采集接口",
     "name": "茅台资源站采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml",
+    "api": "https://caiji.maotaizy.cc/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "如意资源网采集接口",
     "name": "如意资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://cj.rycjapi.com/api.php/provide/vod/at/xml",
+    "api": "https://cj.rycjapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "红牛云播资源采集地址",
     "name": "红牛云播资源采集地址",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://www.hongniuzy2.com/api.php/provide/vod/at/xml",
+    "api": "https://www.hongniuzy2.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "光速资源站采集接口地址",
     "name": "光速资源站采集接口地址",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://api.guangsuapi.com/api.php/provide/vod/at/xml",
+    "api": "https://api.guangsuapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "速播资源采集规则地址",
     "name": "速播资源采集规则地址",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://subocj.com/api.php/provide/vod/at/xml",
+    "api": "https://subocj.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "豪华资源网采集接口地址",
     "name": "豪华资源网采集接口地址",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://hhzyapi.com/api.php/provide/vod/at/xml",
+    "api": "https://hhzyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "虎牙资源采集网采集接口",
     "name": "虎牙资源采集网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://www.huyaapi.com/api.php/provide/vod/at/xml",
+    "api": "https://www.huyaapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "爱奇艺资源站采集接口",
     "name": "爱奇艺资源站采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://iqiyizyapi.com/api.php/provide/vod/at/xml",
+    "api": "https://iqiyizyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "豆瓣资源采集站采集接口大全",
     "name": "豆瓣资源采集站采集接口大全",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://caiji.dbzy5.com/api.php/provide/vod/at/xml",
+    "api": "https://caiji.dbzy5.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "魔都动漫资源采集网采集接口",
     "name": "魔都动漫资源采集网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://www.mdzyapi.com/api.php/provide/vod/at/xml",
+    "api": "https://www.mdzyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "ikun资源网采集接口",
     "name": "ikun资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://ikunzyapi.com/api.php/provide/vod/at/xml",
+    "api": "https://ikunzyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "OK资源采集网采集接口",
     "name": "OK资源采集网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/http://api.okzyw.net/api.php/provide/vod/at/xml",
+    "api": "http://api.okzyw.net/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "U酷资源网采集地址",
     "name": "U酷资源网采集地址",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://api.ukuapi88.com/api.php/provide/vod/at/xml",
+    "api": "https://api.ukuapi88.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "量子资源网资源采集接口",
     "name": "量子资源网资源采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://cj.lziapi.com/api.php/provide/vod/at/xml",
+    "api": "https://cj.lziapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "最大资源网采集接口",
     "name": "最大资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://api.zuidapi.com/api.php/provide/vod/at/xml",
+    "api": "https://api.zuidapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "天涯影视资源网采集接口",
     "name": "天涯影视资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://tyyszyapi.com/api.php/provide/vod/at/xml",
+    "api": "https://tyyszyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "电影天堂采集综合资源接口",
     "name": "电影天堂采集综合资源接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/http://caiji.dyttzyapi.com/api.php/provide/vod/at/xml",
+    "api": "http://caiji.dyttzyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "百度资源采集接口",
     "name": "百度资源采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://api.apibdzy.com/api.php/provide/vod/at/xml",
+    "api": "https://api.apibdzy.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "鸭鸭（丫丫）资源网采集接口",
     "name": "鸭鸭（丫丫）资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://cj.yayazy.net/api.php/provide/vod/at/xml",
+    "api": "https://cj.yayazy.net/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "牛牛资源网采集接口",
     "name": "牛牛资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://api.niuniuzy.me/api.php/provide/vod/at/xml",
+    "api": "https://api.niuniuzy.me/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "360资源站采集接口",
     "name": "360资源站采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://360zyzz.com/api.php/provide/vod/at/xml",
+    "api": "https://360zyzz.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "卧龙影视资源采集站采集接口",
     "name": "卧龙影视资源采集站采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://collect.wolongzy.cc/api.php/provide/vod/at/xml",
+    "api": "https://collect.wolongzy.cc/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "极速资源网采集接口",
     "name": "极速资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://jszyapi.com/api.php/provide/vod/at/xml",
+    "api": "https://jszyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "暴风资源网采集接口",
     "name": "暴风资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://bfzyapi.com/api.php/provide/vod/at/xml",
+    "api": "https://bfzyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "非凡资源网采集接口",
     "name": "非凡资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/http://api.ffzyapi.com/api.php/provide/vod/at/xml",
+    "api": "http://api.ffzyapi.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "樱花资源网采集接口",
     "name": "樱花资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://m3u8.apiyhzy.com/api.php/provide/vod/at/xml",
+    "api": "https://m3u8.apiyhzy.com/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   },
   {
     "key": "无尽资源网采集接口",
     "name": "无尽资源网采集接口",
-    "api": "https://cfkua.wokaotianshi.eu.org/https://api.wujinapi.me/api.php/provide/vod/at/xml",
+    "api": "https://api.wujinapi.me/api.php/provide/vod/at/xml",
     "useInSearchAll": true
   }
 ];
