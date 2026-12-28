@@ -15,16 +15,17 @@ declare global {
 const HLS_CONFIG = {
     enableWorker: true,
     lowLatencyMode: false,
-    startBufferLength: 30, 
-    maxBufferLength: 300, 
-    maxMaxBufferLength: 1200,
-    maxBufferSize: 512 * 1024 * 1024,
-    backBufferLength: 120,
+    startBufferLength: 45, 
+    maxBufferLength: 480, 
+    maxMaxBufferLength: 1500,
+    maxBufferSize: 768 * 1024 * 1024,
+    backBufferLength: 180,
     fragLoadingTimeOut: 30000,
     fragLoadingMaxRetry: 10,
     levelLoadingTimeOut: 30000,
     manifestLoadingTimeOut: 30000,
-    maxLoadingDelay: 5,
+    maxLoadingDelay: 8,
+    startFragPrefetch: true,
     maxBufferHole: 1.0,
     highBufferWatchdogPeriod: 3,
     nudgeOffset: 0.1,
@@ -33,15 +34,21 @@ const HLS_CONFIG = {
 
 const EPISODES_PER_SECTION = 20;
 
-// 预开下一集：后台同时预加载后 3 集，每集缓冲约 30 秒
+// 分片后台预取与共享缓存（跨播放器实例复用，减少卡顿与重复下载）
+const FRAGMENT_CACHE_LIMIT = 256 * 1024 * 1024;
+const FRAGMENT_CACHE_TTL = 30 * 60 * 1000;
+const FRAGMENT_PREFETCH_AHEAD = 6;
+const FRAGMENT_PREFETCH_WORKERS = 3;
+
+// 预开下一集：后台同时预加载后 3 集，每集缓冲约 45 秒
 const PRELOAD_EPISODE_COUNT = 3;
-const PRELOAD_BUFFER_SECONDS = 30;
+const PRELOAD_BUFFER_SECONDS = 45;
 const PLAYER_SLOT_COUNT = PRELOAD_EPISODE_COUNT + 1;
 const PRELOAD_HLS_CONFIG = {
     ...HLS_CONFIG,
     maxBufferLength: PRELOAD_BUFFER_SECONDS,
     maxMaxBufferLength: PRELOAD_BUFFER_SECONDS + 5,
-    backBufferLength: 5,
+    backBufferLength: 10,
     startBufferLength: PRELOAD_BUFFER_SECONDS,
 };
 
@@ -128,6 +135,7 @@ interface PlaylistSeg {
     keyUri: string;
     mapUri: string;
     isAdUrl: boolean;
+    offGrid: boolean; // 时长不在 0.01s 网格上（如 1/30s 网格的插播广告）
 }
 
 /**
@@ -171,7 +179,8 @@ const cleanM3u8Content = (originalContent: string, baseUrl: string): { content: 
             discontinuity: tags.some(t => t.startsWith('#EXT-X-DISCONTINUITY')),
             keyUri: currentKeyUri,
             mapUri: currentMapUri,
-            isAdUrl: AD_HOST_PATTERN.test(u.hostname) || AD_PATH_PATTERN.test(`${u.pathname}${u.search}`)
+            isAdUrl: AD_HOST_PATTERN.test(u.hostname) || AD_PATH_PATTERN.test(`${u.pathname}${u.search}`),
+            offGrid: duration > 0 && Math.abs(duration * 100 - Math.round(duration * 100)) > 0.01
         });
         pendingTagLines = [];
     });
@@ -190,7 +199,8 @@ const cleanM3u8Content = (originalContent: string, baseUrl: string): { content: 
         if (s.isAdUrl || (hasDominant && s.fp !== dominantFp)) adIds.add(i);
     });
 
-    // 信号 3：#EXT-X-DISCONTINUITY 划分出的短插入段（同目录广告也能识别）
+    // 信号 3：#EXT-X-DISCONTINUITY 划分出的短插入段
+    // 同目录、同命名、同 KEY/MAP 的插播广告，还需结合「时长网格指纹」与「夹心短段结构」识别
     const blocks: number[][] = [];
     segs.forEach((s, i) => {
         if (s.discontinuity || blocks.length === 0) blocks.push([]);
@@ -204,25 +214,42 @@ const cleanM3u8Content = (originalContent: string, baseUrl: string): { content: 
             ids.forEach(i => { const fp = segs[i].fp; counts[fp] = (counts[fp] || 0) + 1; });
             return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
         };
+        const blockOffGridRatio = (ids: number[]) => ids.length
+            ? ids.filter(i => segs[i].offGrid).length / ids.length : 0;
         const mainBlock = blocks.reduce((best, cur) => blockDuration(cur) > blockDuration(best) ? cur : best, blocks[0]);
         const mainFp = blockFp(mainBlock);
         const mainKey = mainBlock.map(i => segs[i].keyUri).find(Boolean) || '';
         const mainMap = mainBlock.map(i => segs[i].mapUri).find(Boolean) || '';
+        const mainOffGridRatio = blockOffGridRatio(mainBlock);
         const maxAdDuration = Math.min(120, Math.max(15, totalDuration * 0.25));
-        blocks.forEach(ids => {
+        blocks.forEach((ids, bi) => {
             if (ids === mainBlock) return;
-            if (blockDuration(ids) > maxAdDuration) return;
+            const dur = blockDuration(ids);
+            if (dur > maxAdDuration) return;
             const key = ids.map(i => segs[i].keyUri).find(Boolean) || '';
             const map = ids.map(i => segs[i].mapUri).find(Boolean) || '';
+            // 信号 4：切片时长网格与正片不同（正片 0.01s 网格、广告 1/30s 网格）
+            const gridMismatch = ids.length > 0 && blockOffGridRatio(ids) >= 0.5 && mainOffGridRatio <= 0.1;
+            // 信号 5：被两段明显更长的正片夹住的极短插入块（同目录同密钥仍可识别）
+            const prevDur = bi > 0 ? blockDuration(blocks[bi - 1]) : 0;
+            const nextDur = bi < blocks.length - 1 ? blockDuration(blocks[bi + 1]) : 0;
+            const sandwiched = dur > 0 && dur <= Math.min(60, totalDuration * 0.05)
+                && prevDur >= Math.max(60, dur * 4)
+                && nextDur >= Math.max(60, dur * 4);
             const suspicious = blockFp(ids) !== mainFp
                 || ids.some(i => segs[i].isAdUrl)
                 || (!!mainKey && !!key && key !== mainKey)
-                || (!!mainMap && !!map && map !== mainMap);
+                || (!!mainMap && !!map && map !== mainMap)
+                || gridMismatch
+                || sandwiched;
             if (suspicious) ids.forEach(i => adIds.add(i));
         });
     }
 
-    if (adIds.size === 0) return { content: originalContent, removedCount: 0, log: '未清洗' };
+    // 防御：若疑似广告占比过高，视为异常播放列表，不做清洗以免误删正片
+    if (adIds.size === 0 || adIds.size >= segs.length * 0.7) {
+        return { content: originalContent, removedCount: 0, log: '未清洗' };
+    }
 
     const removeLines = new Set<number>();
     adIds.forEach(i => {
@@ -295,16 +322,69 @@ const fetchAndCleanM3u8 = async (url: string, depth = 0): Promise<{ content: str
         }
         if (bestUrl) return fetchAndCleanM3u8(bestUrl, depth + 1);
     }
-    return cleanM3u8Content(content, url);
+    const result = cleanM3u8Content(content, url);
+    if (result.removedCount > 0) playlistSegments.set(url, extractSegmentUrls(result.content, url));
+    return result;
 };
 
-/** Hls.js 播放列表加载器：每次加载 master/子 playlist 都清洗，兜底静态清洗遗漏与运行期刷新的广告 */
+interface CachedFragment {
+    data: ArrayBuffer;
+    size: number;
+    ts: number;
+}
+
+// 跨实例共享的分片缓存与播放列表索引（切集/回退时直接命中，减少重复下载）
+const fragmentCache = new Map<string, CachedFragment>();
+let fragmentCacheBytes = 0;
+const playlistSegments = new Map<string, string[]>();
+
+const touchCachedFragment = (url: string): CachedFragment | null => {
+    const hit = fragmentCache.get(url);
+    if (!hit) return null;
+    if (Date.now() - hit.ts > FRAGMENT_CACHE_TTL) {
+        fragmentCache.delete(url);
+        fragmentCacheBytes -= hit.size;
+        return null;
+    }
+    fragmentCache.delete(url);
+    hit.ts = Date.now();
+    fragmentCache.set(url, hit);
+    return hit;
+};
+
+const cacheFragment = (url: string, data: ArrayBuffer) => {
+    if (!url || !data || data.byteLength === 0 || data.byteLength > FRAGMENT_CACHE_LIMIT / 4) return;
+    const existing = fragmentCache.get(url);
+    if (existing) fragmentCacheBytes -= existing.size;
+    fragmentCache.set(url, { data, size: data.byteLength, ts: Date.now() });
+    fragmentCacheBytes += data.byteLength;
+    while (fragmentCacheBytes > FRAGMENT_CACHE_LIMIT) {
+        const oldest = fragmentCache.keys().next().value;
+        if (!oldest) break;
+        const item = fragmentCache.get(oldest);
+        fragmentCache.delete(oldest);
+        if (item) fragmentCacheBytes -= item.size;
+    }
+};
+
+const extractSegmentUrls = (content: string, baseUrl: string): string[] => {
+    const urls: string[] = [];
+    content.split(/\r?\n/).forEach(line => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) return;
+        const abs = toAbsoluteUrl(trimmed, baseUrl);
+        if (/^https?:\/\//i.test(abs)) urls.push(abs);
+    });
+    return urls;
+};
+
+/** Hls.js 播放列表加载器：每次加载 master/子 playlist 都记录分片列表，并在开启去广告时执行清洗 */
 const createCleanPlaylistLoader = (isEnabled: () => boolean) => {
     const BaseLoader = (window as any).Hls?.DefaultConfig?.pLoader || (window as any).Hls?.DefaultConfig?.loader;
     if (!BaseLoader) return undefined;
     return class CleanPlaylistLoader extends BaseLoader {
         load(context: any, config: any, callbacks: any) {
-            if (!isEnabled() || context?.responseType !== 'text' || !context?.url || context.url.startsWith('blob:')) {
+            if (context?.responseType !== 'text' || !context?.url || context.url.startsWith('blob:')) {
                 return super.load(context, config, callbacks);
             }
             const wrapped = {
@@ -312,11 +392,108 @@ const createCleanPlaylistLoader = (isEnabled: () => boolean) => {
                 onSuccess: (response: any, stats: any, ctx: any, details: any) => {
                     try {
                         const data = response?.data;
-                        if (typeof data === 'string' && data.includes('#EXTM3U')) {
-                            const cleaned = cleanM3u8Content(data, ctx?.url || context.url);
+                        const playlistUrl = ctx?.url || context.url;
+                        if (typeof data === 'string' && data.includes('#EXTM3U') && !data.includes('#EXT-X-STREAM-INF')) {
+                            const cleaned = isEnabled()
+                                ? cleanM3u8Content(data, playlistUrl)
+                                : { content: data, removedCount: 0, log: '未清洗' };
                             if (cleaned.removedCount > 0) response = { ...response, data: cleaned.content };
+                            playlistSegments.set(playlistUrl, extractSegmentUrls(response.data, playlistUrl));
+                            if (playlistSegments.size > 20) {
+                                const oldest = playlistSegments.keys().next().value;
+                                if (oldest) playlistSegments.delete(oldest);
+                            }
                         }
                     } catch (e) {}
+                    return callbacks.onSuccess(response, stats, ctx, details);
+                }
+            };
+            return super.load(context, config, wrapped);
+        }
+    };
+};
+
+/** Hls.js 分片加载器：命中共享缓存直接返回，否则 3 线程后台预取后续分片 */
+const createPrefetchFragmentLoader = () => {
+    const BaseLoader = (window as any).Hls?.DefaultConfig?.loader;
+    if (!BaseLoader) return undefined;
+    const queue: string[] = [];
+    const queued = new Set<string>();
+    let active = 0;
+
+    const pump = () => {
+        while (active < FRAGMENT_PREFETCH_WORKERS && queue.length > 0) {
+            const url = queue.shift();
+            if (!url) break;
+            if (touchCachedFragment(url)) { queued.delete(url); continue; }
+            active++;
+            fetch(url, { mode: 'cors', credentials: 'omit' })
+                .then(res => res.ok ? res.arrayBuffer() : Promise.reject(new Error(`HTTP ${res.status}`)))
+                .then(buf => { if (buf.byteLength > 0) cacheFragment(url, buf); })
+                .catch(() => {})
+                .finally(() => { active--; queued.delete(url); pump(); });
+        }
+    };
+
+    const schedulePrefetch = (currentUrl: string, sn: number) => {
+        let urls: string[] | null = null;
+        for (const list of playlistSegments.values()) {
+            if (list.includes(currentUrl)) { urls = list; break; }
+        }
+        if (!urls) return;
+        const idx = (typeof sn === 'number' && sn >= 0 && sn < urls.length) ? sn : urls.indexOf(currentUrl);
+        if (idx < 0) return;
+        for (let k = 1; k <= FRAGMENT_PREFETCH_AHEAD; k++) {
+            const u = urls[idx + k];
+            if (!u || queued.has(u) || touchCachedFragment(u)) continue;
+            queued.add(u);
+            queue.push(u);
+        }
+        pump();
+    };
+
+    return class PrefetchFragmentLoader extends BaseLoader {
+        load(context: any, config: any, callbacks: any) {
+            const url = context?.url;
+            const isFrag = context?.responseType === 'arraybuffer' && typeof url === 'string' && !url.startsWith('blob:');
+            if (!isFrag) return super.load(context, config, callbacks);
+
+            let aborted = false;
+            const originalAbort = this.abort;
+            this.abort = () => { aborted = true; return originalAbort ? originalAbort.call(this) : undefined; };
+
+            const cached = touchCachedFragment(url);
+            if (cached) {
+                // 异步返回，避免同步重入 Hls.js 状态机；stats 用合理耗时避免 ABR 误判带宽
+                Promise.resolve().then(() => {
+                    if (aborted) return;
+                    const stats: any = this.stats || {};
+                    stats.loading = stats.loading || {};
+                    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                    const est = Math.max(25, Math.round(cached.size / 4000));
+                    stats.loading.start = now - est;
+                    stats.loading.first = now - Math.round(est * 0.6);
+                    stats.loading.end = now;
+                    stats.loaded = cached.size;
+                    stats.total = cached.size;
+                    stats.aborted = false;
+                    callbacks.onSuccess({ url, data: cached.data, code: 200 }, stats, context, null);
+                });
+                schedulePrefetch(url, context?.frag?.sn);
+                return;
+            }
+
+            const wrapped = {
+                ...callbacks,
+                onSuccess: (response: any, stats: any, ctx: any, details: any) => {
+                    const data = response?.data;
+                    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+                        const buf = data instanceof ArrayBuffer
+                            ? data
+                            : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+                        if (buf.byteLength > 0) cacheFragment(url, buf);
+                    }
+                    schedulePrefetch(url, context?.frag?.sn);
                     return callbacks.onSuccess(response, stats, ctx, details);
                 }
             };
@@ -701,10 +878,7 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
       setIsCopied(false);
   };
 
-  const getShareText = () => {
-      if (!details) return currentUrl;
-      return `正在观看《${details.title}》\n播放链接：${currentUrl}\n(分享自 StreamHub Vision)`;
-  };
+  const getShareText = () => currentUrl || '';
 
   const copyShareText = async () => {
     const text = getShareText();
@@ -1318,10 +1492,12 @@ const Player: React.FC<PlayerProps> = ({ setView, movieId, currentSource, source
               m3u8: function (video: HTMLVideoElement, mediaUrl: string, artInstance: any) {
                   const preloadMode = holder.flags.preload;
                   if (window.Hls && window.Hls.isSupported()) {
-                      const cleanLoader = enableAdBlockRef.current ? createCleanPlaylistLoader(() => enableAdBlockRef.current) : undefined;
+                      const cleanLoader = createCleanPlaylistLoader(() => enableAdBlockRef.current);
+                      const prefetchLoader = createPrefetchFragmentLoader();
                       const hls = new window.Hls({
                           ...(preloadMode ? PRELOAD_HLS_CONFIG : HLS_CONFIG),
-                          ...(cleanLoader ? { pLoader: cleanLoader } : {})
+                          ...(cleanLoader ? { pLoader: cleanLoader } : {}),
+                          ...(prefetchLoader ? { fLoader: prefetchLoader } : {})
                       });
                       hls.loadSource(mediaUrl);
                       hls.attachMedia(video);
