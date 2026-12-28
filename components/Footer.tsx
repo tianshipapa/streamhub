@@ -1,13 +1,15 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { ViewState } from '../types';
 import { Icon } from './Icon';
+import DownloadModal from './DownloadModal';
 
 interface FooterProps {
   currentView: ViewState;
 }
 
 const Footer: React.FC<FooterProps> = ({ currentView }) => {
-  const linksRef = useRef<(HTMLAnchorElement | null)[]>([]);
+  const linksRef = useRef<(HTMLElement | null)[]>([]);
+  const [showDownload, setShowDownload] = useState(false);
 
   const handleKeyDown = (e: React.KeyboardEvent, index: number) => {
     const totalLinks = 3;
@@ -52,12 +54,16 @@ const Footer: React.FC<FooterProps> = ({ currentView }) => {
                 ref={el => linksRef.current[1] = el}
                 onKeyDown={(e) => handleKeyDown(e, 1)}
             >保持低调</a>
-            <a 
-                href="https://cfkua.wokaotianshi.eu.org/https://raw.githubusercontent.com/wokaotianshi123/streamhub/refs/heads/main/steamhub4.0latest.apk" 
-                className="hover:text-blue-600 transition-colors focus:outline-none focus:text-blue-600 focus:ring-2 focus:ring-blue-500/50 rounded px-2 py-1"
+            <button
+                type="button"
+                onClick={() => setShowDownload(true)}
+                className="flex items-center gap-1 hover:text-blue-600 transition-colors focus:outline-none focus:text-blue-600 focus:ring-2 focus:ring-blue-500/50 rounded px-2 py-1 font-medium"
                 ref={el => linksRef.current[2] = el}
                 onKeyDown={(e) => handleKeyDown(e, 2)}
-            >下载apk</a>
+            >
+                <Icon name="download" className="text-base" />
+                <span>下载客户端</span>
+            </button>
           </div>
         )}
 
@@ -69,6 +75,7 @@ const Footer: React.FC<FooterProps> = ({ currentView }) => {
           </div>
         )}
       </div>
+      <DownloadModal open={showDownload} onClose={() => setShowDownload(false)} />
     </footer>
   );
 };
