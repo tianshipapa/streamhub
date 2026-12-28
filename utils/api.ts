@@ -18,12 +18,12 @@ interface ProxyConfig {
 const PROXIES: ProxyConfig[] = [
   // Electron 或 HBuilderX (App) 环境下优先使用直连
   ...(isElectron || isHBuilder ? [{ url: '', type: 'append' }] as ProxyConfig[] : []),
-  // Web 环境下使用本地 Proxy 或公共 Proxy
+  // Web 环境下优先同源本地代理，其次公共兜底代理
   { url: '/api/proxy?url=', type: 'query' },
-  // 移除 corsproxy.io，因为可能导致部分地区连接困难或被墙
+  { url: 'https://cfkua.wokaotianshi.eu.org/', type: 'append' },
+  // 以下公共代理作为备用，移除 corsproxy.io（部分地区连接困难）
   { url: 'https://api.codetabs.com/v1/proxy?quest=', type: 'query' },
   { url: 'https://api.allorigins.win/raw?url=', type: 'query' },
-  // 添加一个备用
   { url: 'https://api.allorigins.win/get?url=', type: 'query' }
 ];
 

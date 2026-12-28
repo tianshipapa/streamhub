@@ -1,7 +1,8 @@
 
 import { Movie } from '../types';
 import { fetchViaProxy } from './api';
-import { resolveDoubanProxy } from './proxy';
+import { resolveDoubanProxy, buildProxyFromUrl } from './proxy';
+import { getFallbackProxyUrl } from './storage';
 
 // 内存缓存，避免重复请求
 const imageCache = new Map<string, string | null>();
@@ -86,41 +87,57 @@ export const fetchTmdbImage = async (id: string): Promise<string | null> => {
  * 独立的豆瓣推荐模块逻辑
  * 仅获取豆瓣列表数据，不阻塞等待高清图片
  */
+const fetchJsonViaUrl = async (url: string, timeoutMs: number): Promise<any | null> => {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    if (!res.ok) return null;
+    const text = await res.text();
+    if (!text || !text.trim().startsWith('{')) return null;
+    const parsed = JSON.parse(text);
+    return parsed && Array.isArray(parsed.subjects) ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+};
+
+/**
+ * 独立的豆瓣推荐模块逻辑
+ * 仅获取豆瓣列表数据，不阻塞等待高清图片
+ */
 export const fetchDoubanRecommend = async (type: 'movie' | 'tv', tag: string, pageStart: number = 0): Promise<Movie[]> => {
   const targetUrl = `https://movie.douban.com/j/search_subjects?type=${type}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=24&page_start=${pageStart}`;
   
   let data: any = null;
+  let usedProxy = await resolveDoubanProxy();
 
-  // 策略 1: 优先使用本地/同源或用户配置的代理（自带 Referer，解决 403 与跨域）
-  const proxy = await resolveDoubanProxy();
-  if (proxy.kind !== 'direct') {
-      try {
-          const proxyUrl = proxy.buildUrl(targetUrl);
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 8000); // 8秒超时
-          const res = await fetch(proxyUrl, { signal: controller.signal });
-          clearTimeout(timeoutId);
-          
-          if (res.ok) {
-              const text = await res.text();
-              if (text && text.trim().startsWith('{')) {
-                  data = JSON.parse(text);
-              }
-          }
-      } catch (e) {
-          // 本地代理失败，静默回退到策略 2
-      }
+  // 策略 1: 优先使用本地/同源或用户配置的代理（自带 Referer，解决 403/418 与跨域）
+  if (usedProxy.kind !== 'direct') {
+    data = await fetchJsonViaUrl(usedProxy.buildUrl(targetUrl), 8000);
   }
 
-  // 策略 2: 如果策略1失败，回退到系统 fetchViaProxy (包含本地 /api/proxy 和其他公共代理)
+  // 策略 2: 当前代理失败时，立即尝试公共兜底代理（避免等待公共代理链超时）
+  if (!data) {
+    const fallback = getFallbackProxyUrl().trim();
+    if (fallback && fallback !== usedProxy.base) {
+      const fallbackProxy = buildProxyFromUrl(fallback, 'fallback-public', '公共兜底代理');
+      data = await fetchJsonViaUrl(fallbackProxy.buildUrl(targetUrl), 8000);
+      if (data) usedProxy = fallbackProxy;
+    }
+  }
+
+  // 策略 3: 最后回退到系统 fetchViaProxy（同源 /api/proxy 与备用公共代理链）
   if (!data) {
     try {
-        const text = await fetchViaProxy(targetUrl);
-        if (text && text.trim().startsWith('{')) {
-            data = JSON.parse(text);
-        }
+      const text = await fetchViaProxy(targetUrl);
+      if (text && text.trim().startsWith('{')) {
+        const parsed = JSON.parse(text);
+        if (parsed && Array.isArray(parsed.subjects)) data = parsed;
+      }
     } catch (e) {
-        console.error("Douban fetch error:", e);
+      console.error("Douban fetch error:", e);
     }
   }
 
@@ -133,7 +150,7 @@ export const fetchDoubanRecommend = async (type: 'movie' | 'tv', tag: string, pa
         if (cover) {
             cover = cover.replace('s_ratio_poster', 'l_ratio_poster');
             // 列表缩略图应用代理（复用上面已解析的代理）
-            if (cover.includes('doubanio.com')) cover = proxy.buildUrl(cover);
+            if (cover.includes('doubanio.com')) cover = usedProxy.buildUrl(cover);
         }
 
         return {
