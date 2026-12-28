@@ -50,6 +50,8 @@ interface MaintenanceStats {
     cleanedList: Source[];
     deadApis: string[];
     duplicateApis: string[];
+    /** 本次实际参与测速的 API 集合；仅选中部分源测速时用于限制清理范围 */
+    scopeApis?: string[];
 }
 
 interface ExtendedHomeProps extends HomeProps {
@@ -345,15 +347,21 @@ const Home: React.FC<ExtendedHomeProps> = ({
     setCheckInterrupted(false);
     setMaintenanceStats(null);
 
-    const total = allSources.length;
+    // 勾选了源时只测选中的源，未勾选时测全部源
+    const targetSources = selectedApis.size > 0
+      ? allSources.filter(s => selectedApis.has(s.api))
+      : allSources;
+    const total = targetSources.length;
     if (total === 0) {
       checkAbortRef.current = null;
       setIsCheckingSources(false);
-      alert('当前没有源站可供检测');
+      alert(selectedApis.size > 0 ? '选中的源已不在当前源列表中，请重新勾选' : '当前没有源站可供检测');
       return;
     }
+    const isPartialScope = targetSources.length < allSources.length;
+    const scopeApis = targetSources.map(s => s.api);
 
-    setCheckProgress({ current: 0, total, name: `准备开始 ${SOURCE_CHECK_CONCURRENCY} 路并发测速...` });
+    setCheckProgress({ current: 0, total, name: `准备开始 ${SOURCE_CHECK_CONCURRENCY} 路并发测速（共 ${total} 个源）...` });
 
     type ProbeOutcome = { result: string; latency: number } | null;
     type CheckEntry = { index: number; kind: 'ok' | 'dead' | 'duplicate'; source: Source; api: string };
@@ -381,7 +389,7 @@ const Home: React.FC<ExtendedHomeProps> = ({
       while (!controller.signal.aborted) {
         const index = nextIndex++;
         if (index >= total) break;
-        const s = allSources[index];
+        const s = targetSources[index];
         activeNames[workerId] = s.name;
         updateProgress();
 
@@ -448,17 +456,33 @@ const Home: React.FC<ExtendedHomeProps> = ({
         total,
         cleanedList: workingSources,
         deadApis: deadApis,
-        duplicateApis: duplicateApis
+        duplicateApis: duplicateApis,
+        ...(isPartialScope ? { scopeApis } : {})
     });
     setCheckProgress({ current: total, total, name: '测速完成' });
   };
 
   const confirmCleanup = () => {
       if (!maintenanceStats) return;
-      if (confirm(`测速完成！\n- 发现失效源: ${maintenanceStats.dead} 个\n- 发现重复项: ${maintenanceStats.duplicates} 个\n\n是否应用清理计划？`)) {
-          const finalCustoms = maintenanceStats.cleanedList.filter(s => s.isCustom);
-          onUpdateCustomSources(finalCustoms);
-          onUpdateDisabledSources(maintenanceStats.deadApis);
+      if (confirm(`测速完成！\n- 发现失效源: ${maintenanceStats.dead} 个\n- 发现重复项: ${maintenanceStats.duplicates} 个\n\n是否应用清理计划？${maintenanceStats.scopeApis ? '\n（仅清理本次参与测速的源，未测源不受影响）' : ''}`)) {
+          if (maintenanceStats.scopeApis) {
+              // 部分测速：只清理本次测试过的源，未测自定义源与未测禁用状态保持不变
+              const scopeSet = new Set(maintenanceStats.scopeApis);
+              const healthySet = new Set(maintenanceStats.cleanedList);
+              const finalCustoms = allSources.filter(s =>
+                  s.isCustom && (!scopeSet.has(s.api) || healthySet.has(s))
+              );
+              const mergedDisabled = getDisabledSourceApis().filter(api => !scopeSet.has(api));
+              maintenanceStats.deadApis.forEach(api => {
+                  if (!mergedDisabled.includes(api)) mergedDisabled.push(api);
+              });
+              onUpdateCustomSources(finalCustoms);
+              onUpdateDisabledSources(mergedDisabled);
+          } else {
+              const finalCustoms = maintenanceStats.cleanedList.filter(s => s.isCustom);
+              onUpdateCustomSources(finalCustoms);
+              onUpdateDisabledSources(maintenanceStats.deadApis);
+          }
           setMaintenanceStats(null);
           alert('源列表已优化');
       }
@@ -980,10 +1004,11 @@ const Home: React.FC<ExtendedHomeProps> = ({
                     <button 
                         onClick={runSourceCheck} 
                         disabled={isCheckingSources}
+                        title={selectedApis.size > 0 ? `当前已勾选 ${selectedApis.size} 个源，仅对选中源测速；取消勾选后测全部源` : '未勾选源时测全部源；勾选后可只测选中源'}
                         className={`flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm transition-all shadow-sm ${isCheckingSources ? 'bg-gray-100 text-gray-400 cursor-not-allowed' : 'bg-blue-600 text-white hover:bg-blue-700'}`}
                     >
                         {isCheckingSources ? <Icon name="sync" className="animate-spin" /> : <Icon name="speed" />}
-                        <span>{isCheckingSources ? '正在 3 路并发测速...' : '一键测速（3路并发 · 检测 + 延迟）'}</span>
+                        <span>{isCheckingSources ? '正在 3 路并发测速...' : (selectedApis.size > 0 ? `一键测速选中源（${selectedApis.size} 个 · 3路并发）` : '一键测速（3路并发 · 检测 + 延迟）')}</span>
                     </button>
 
                     {isCheckingSources && (
@@ -1012,7 +1037,7 @@ const Home: React.FC<ExtendedHomeProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-3 mb-5 px-4 py-3 rounded-lg bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800/50 animate-fadeIn">
                         <div className="flex flex-wrap items-center space-x-3 text-xs font-bold text-blue-700 dark:text-blue-300">
                             <Icon name="speed" className="text-sm" />
-                            <span>测速完成</span>
+                            <span>{maintenanceStats.scopeApis ? `测速完成（已测 ${maintenanceStats.total} 个选中源）` : '测速完成'}</span>
                             <span className="text-green-600 dark:text-green-400">正常 {maintenanceStats.cleanedList.length}</span>
                             <span className="text-red-500 dark:text-red-400">失效 {maintenanceStats.dead}</span>
                             <span className="text-orange-500 dark:text-orange-400">重复 {maintenanceStats.duplicates}</span>

@@ -7,6 +7,7 @@ import {
   buildAccelDownloadUrl,
   fetchLatestRelease,
   formatBytes,
+  formatSpeed,
   pickFastestPrefix,
   pickProbeUrl,
   pickReleaseAsset,
@@ -41,6 +42,9 @@ const DownloadModal: React.FC<DownloadModalProps> = ({ open, onClose }) => {
   const [notice, setNotice] = useState('');
   const [directDownloading, setDirectDownloading] = useState(false);
   const [directPercent, setDirectPercent] = useState(0);
+  const [directLoaded, setDirectLoaded] = useState(0);
+  const [directTotal, setDirectTotal] = useState(0);
+  const [directSpeed, setDirectSpeed] = useState(0);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -118,6 +122,9 @@ const DownloadModal: React.FC<DownloadModalProps> = ({ open, onClose }) => {
     setNotice('');
     setDirectDownloading(false);
     setDirectPercent(0);
+    setDirectLoaded(0);
+    setDirectTotal(0);
+    setDirectSpeed(0);
     setLoadingRelease(true);
     fetchLatestRelease(true).then(info => {
       if (mounted) setRelease(info);
@@ -246,13 +253,36 @@ const DownloadModal: React.FC<DownloadModalProps> = ({ open, onClose }) => {
     if (!selectedAsset || !finalUrl || directDownloading) return;
     setDirectDownloading(true);
     setDirectPercent(0);
+    setDirectLoaded(0);
+    setDirectTotal(selectedAsset.size || 0);
+    setDirectSpeed(0);
     setNotice('正在准备直接下载...');
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     directAbortRef.current = controller;
-    const result = await triggerDirectDownload(finalUrl, selectedAsset.name, setDirectPercent, controller?.signal);
-    directAbortRef.current = null;
-    setDirectDownloading(false);
-    if (result.message !== '已取消直接下载') setNotice(result.message);
+    try {
+      const result = await triggerDirectDownload(
+        finalUrl,
+        selectedAsset.name,
+        (percent, detail) => {
+          setDirectPercent(percent);
+          if (detail) {
+            setDirectLoaded(detail.received);
+            if (detail.total > 0) setDirectTotal(detail.total);
+            setDirectSpeed(detail.speed || 0);
+          }
+        },
+        controller?.signal
+      );
+      if (result.message !== '已取消直接下载') setNotice(result.message);
+    } catch (e: any) {
+      if (!controller?.signal.aborted) {
+        setNotice(`直接下载失败：${e?.message || e}，可改用「用浏览器下载」。`);
+      }
+    } finally {
+      directAbortRef.current = null;
+      setDirectDownloading(false);
+      setDirectSpeed(0);
+    }
   };
 
   const handleCopyUrl = async () => {
@@ -388,6 +418,27 @@ const DownloadModal: React.FC<DownloadModalProps> = ({ open, onClose }) => {
 
         {notice && <p className="text-xs sm:text-sm text-blue-600 dark:text-blue-400 mb-4 font-medium">{notice}</p>}
 
+        {directDownloading && (
+          <div className="mb-5 space-y-2">
+            <div className="w-full h-3 rounded-full bg-gray-100 dark:bg-slate-700 overflow-hidden">
+              <div
+                className={`h-full bg-green-500 transition-all duration-200 ${directTotal > 0 ? '' : 'w-1/3 animate-pulse'}`}
+                style={directTotal > 0 ? { width: `${Math.max(2, directPercent)}%` } : undefined}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between text-xs font-bold text-gray-500 dark:text-gray-300">
+              <span>
+                已下载 {directLoaded > 0 ? formatBytes(directLoaded) || `${directLoaded} B` : '0 MB'}
+                {directTotal > 0 ? ` / ${formatBytes(directTotal)}` : ''}
+              </span>
+              <span>
+                {directSpeed > 0 ? `${formatSpeed(directSpeed)} · ` : ''}
+                {directTotal > 0 ? `${directPercent}%` : '正在获取文件大小...'}
+              </span>
+            </div>
+          </div>
+        )}
+
         {!release && !loadingRelease && (
           <p className="text-xs sm:text-sm text-red-500 mb-4">
             无法获取 Release 信息，请稍后重试或直接访问{' '}
@@ -414,7 +465,9 @@ const DownloadModal: React.FC<DownloadModalProps> = ({ open, onClose }) => {
             className={`flex items-center space-x-2 px-6 py-3.5 rounded-xl text-sm sm:text-base font-bold bg-green-600 text-white hover:bg-green-700 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed ${TV_FOCUS}`}
           >
             {directDownloading ? <Icon name="sync" className="animate-spin text-lg" /> : <Icon name="save_alt" className="text-lg" />}
-            <span>{directDownloading ? `直接下载 ${directPercent}%` : '直接下载'}</span>
+            <span>{directDownloading
+              ? (directTotal > 0 ? `直接下载 ${directPercent}%` : (directLoaded > 0 ? `已下载 ${formatBytes(directLoaded)}` : '准备下载...'))
+              : '直接下载'}</span>
           </button>
           <button
             type="button"
