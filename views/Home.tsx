@@ -40,6 +40,9 @@ const REMOTE_SOURCE_PRESETS = [
     { name: '备用采集源', url: 'https://a.wokaotianshi.eu.org/jgcj/zyvying.json' }
 ];
 
+// 源站测速并发路数（同时最多 3 个探测任务并行，避免逐个等待超时）
+const SOURCE_CHECK_CONCURRENCY = 3;
+
 interface MaintenanceStats {
     duplicates: number;
     dead: number;
@@ -350,51 +353,81 @@ const Home: React.FC<ExtendedHomeProps> = ({
       return;
     }
 
-    setCheckProgress({ current: 0, total, name: '准备开始源站测速...' });
+    setCheckProgress({ current: 0, total, name: `准备开始 ${SOURCE_CHECK_CONCURRENCY} 路并发测速...` });
 
-    const seenApis = new Set<string>();
+    type ProbeOutcome = { result: string; latency: number } | null;
+    type CheckEntry = { index: number; kind: 'ok' | 'dead' | 'duplicate'; source: Source; api: string };
+
+    const latencies: Record<string, number> = { ...sourceLatencies };
+    const entries: CheckEntry[] = [];
+    const apiOwner = new Map<string, number>(); // api -> 首次出现的源序号，保证同 API 只探测一次
+    const probeCache = new Map<string, Promise<ProbeOutcome>>();
+    const activeNames: string[] = Array(SOURCE_CHECK_CONCURRENCY).fill('');
+    let checkedCount = 0;
+
+    const updateProgress = () => {
+      const busy = activeNames.filter(Boolean);
+      setCheckProgress({
+        current: checkedCount,
+        total,
+        name: busy.length
+          ? `${SOURCE_CHECK_CONCURRENCY}路并发测速: ${busy[0]}${busy.length > 1 ? ` 等${busy.length}路` : ''}`
+          : `准备开始 ${SOURCE_CHECK_CONCURRENCY} 路并发测速...`
+      });
+    };
+
+    let nextIndex = 0;
+    const worker = async (workerId: number) => {
+      while (!controller.signal.aborted) {
+        const index = nextIndex++;
+        if (index >= total) break;
+        const s = allSources[index];
+        activeNames[workerId] = s.name;
+        updateProgress();
+
+        const isFirst = !apiOwner.has(s.api);
+        if (isFirst) apiOwner.set(s.api, index);
+
+        let probe: ProbeOutcome;
+        if (isFirst) {
+          const linked = createLinkedSignal(controller, 12000);
+          const pending = probeSource(s, linked.signal)
+            .then(v => { linked.clear(); return v; })
+            .catch(() => { linked.clear(); return null as ProbeOutcome; });
+          probeCache.set(s.api, pending);
+          probe = await pending;
+        } else {
+          // 重复 API 复用首次探测结果，不再重复发起网络请求
+          probe = await (probeCache.get(s.api) ?? Promise.resolve(null as ProbeOutcome));
+        }
+
+        activeNames[workerId] = '';
+        if (controller.signal.aborted) return;
+        checkedCount++;
+        updateProgress();
+
+        const healthy = !!probe && isHealthyResponse(probe.result);
+        latencies[s.api] = healthy && probe ? probe.latency : -1;
+        // 与原串行口径一致：首次健康 -> 可用，重复健康 -> 重复项，失效 -> 失效
+        const kind: CheckEntry['kind'] = !healthy ? 'dead' : (isFirst ? 'ok' : 'duplicate');
+        entries.push({ index, kind, source: s, api: s.api });
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(SOURCE_CHECK_CONCURRENCY, total) }, (_, id) => worker(id))
+    );
+
+    entries.sort((a, b) => a.index - b.index);
     const workingSources: Source[] = [];
     const deadApis: string[] = [];
     const duplicateApis: string[] = [];
-    const latencies: Record<string, number> = { ...sourceLatencies };
     let duplicatesCount = 0;
     let deadCount = 0;
-    let checkedCount = 0;
-
-    for (let i = 0; i < total; i++) {
-      if (controller.signal.aborted) break;
-      const s = allSources[i];
-      setCheckProgress({ current: i + 1, total, name: `测速: ${s.name}` });
-
-      if (seenApis.has(s.api)) {
-        duplicatesCount++;
-        duplicateApis.push(s.api);
-        continue;
-      }
-
-      const linked = createLinkedSignal(controller, 12000);
-      try {
-        const { result, latency } = await probeSource(s, linked.signal);
-        linked.clear();
-        if (controller.signal.aborted) break;
-        checkedCount++;
-        if (isHealthyResponse(result)) {
-          workingSources.push(s);
-          seenApis.add(s.api);
-          latencies[s.api] = latency;
-        } else {
-          deadCount++;
-          deadApis.push(s.api);
-          latencies[s.api] = -1;
-        }
-      } catch (err) {
-        linked.clear();
-        if (controller.signal.aborted) break;
-        checkedCount++;
-        deadCount++;
-        deadApis.push(s.api);
-        latencies[s.api] = -1;
-      }
+    for (const e of entries) {
+      if (e.kind === 'ok') workingSources.push(e.source);
+      else if (e.kind === 'dead') { deadCount++; deadApis.push(e.api); }
+      else { duplicatesCount++; duplicateApis.push(e.api); }
     }
 
     setSourceLatenciesState(latencies);
@@ -950,7 +983,7 @@ const Home: React.FC<ExtendedHomeProps> = ({
                         className={`flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm transition-all shadow-sm ${isCheckingSources ? 'bg-gray-100 text-gray-400 cursor-not-allowed' : 'bg-blue-600 text-white hover:bg-blue-700'}`}
                     >
                         {isCheckingSources ? <Icon name="sync" className="animate-spin" /> : <Icon name="speed" />}
-                        <span>{isCheckingSources ? '正在测速...' : '一键测速（检测 + 延迟）'}</span>
+                        <span>{isCheckingSources ? '正在 3 路并发测速...' : '一键测速（3路并发 · 检测 + 延迟）'}</span>
                     </button>
 
                     {isCheckingSources && (
