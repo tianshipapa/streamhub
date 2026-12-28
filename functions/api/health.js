@@ -1,5 +1,5 @@
 export function onRequest() {
-  return new Response(JSON.stringify({ ok: true, service: 'streamhub-host-proxy', version: 1 }), {
+  return new Response(JSON.stringify({ ok: true, binary: true, service: 'streamhub-host-proxy', version: 2 }), {
     status: 200,
     headers: {
       'content-type': 'application/json',

@@ -126,7 +126,7 @@ export const proxyHandler = async (req, res) => {
   const parsed = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
 
   if (parsed.pathname === '/api/health') {
-    sendJson(res, 200, { ok: true, service: 'streamhub-local-proxy', version: 1 });
+    sendJson(res, 200, { ok: true, binary: true, service: 'streamhub-local-proxy', version: 2 });
     return;
   }
 

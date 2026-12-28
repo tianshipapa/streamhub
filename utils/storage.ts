@@ -11,15 +11,18 @@ const ACCELERATION_URL_KEY = 'streamhub_acceleration_url';
 const ACCELERATION_ENABLED_KEY = 'streamhub_acceleration_enabled';
 const DOUBAN_PROXY_KEY = 'streamhub_douban_proxy_url';
 const DOUBAN_PROXY_MODE_KEY = 'streamhub_douban_proxy_mode';
+const FALLBACK_PROXY_KEY = 'streamhub_douban_fallback_proxy';
 const SOURCE_SORT_MODE_KEY = 'streamhub_source_sort_mode';
 const SOURCE_LATENCIES_KEY = 'streamhub_source_latencies';
 const SKIP_CONFIG_PREFIX = 'streamhub_skip_config_';
 export const PRELOAD_NEXT_ENABLED_KEY = 'streamhub_preload_next_enabled';
 const MAX_HISTORY_ITEMS = 50;
 
-// 默认不再使用第三方 cfkua 代理，改为本地自适应（同源 /api/proxy / 本机代理 / 直连）
+// 默认不再使用第三方 cfkua 代理，改为本地自适应（同源 /api/proxy / 本机代理 / 公共兜底）
 export const DEFAULT_DOUBAN_PROXY = 'auto';
 const LEGACY_CFKUA_PROXY = 'https://cfkua.wokaotianshi.eu.org/';
+// 仅当本地与主机代理均不可用时的应急兜底，可在设置中修改或清空关闭
+export const DEFAULT_FALLBACK_PROXY = 'https://cfkua.wokaotianshi.eu.org/';
 
 // --- Skip Intro/Outro Types ---
 export interface SkipConfig {
@@ -184,6 +187,7 @@ export const resetSourcesToDefault = (): void => {
   localStorage.removeItem(ACCELERATION_ENABLED_KEY);
   localStorage.removeItem(DOUBAN_PROXY_KEY);
   localStorage.removeItem(DOUBAN_PROXY_MODE_KEY);
+  localStorage.removeItem(FALLBACK_PROXY_KEY);
   localStorage.removeItem(SOURCE_SORT_MODE_KEY);
   localStorage.removeItem(SOURCE_LATENCIES_KEY);
 };
@@ -225,6 +229,17 @@ export const setDoubanProxyConfig = (mode: DoubanProxyMode, customUrl: string): 
   localStorage.setItem(DOUBAN_PROXY_MODE_KEY, mode);
   if (mode === 'custom') localStorage.setItem(DOUBAN_PROXY_KEY, customUrl);
   else localStorage.removeItem(DOUBAN_PROXY_KEY);
+};
+
+export const getFallbackProxyUrl = (): string => {
+  try {
+    const stored = localStorage.getItem(FALLBACK_PROXY_KEY);
+    return stored === null ? DEFAULT_FALLBACK_PROXY : stored;
+  } catch (e) { return DEFAULT_FALLBACK_PROXY; }
+};
+
+export const setFallbackProxyUrl = (url: string): void => {
+  localStorage.setItem(FALLBACK_PROXY_KEY, (url || '').trim());
 };
 
 // 兼容旧调用入口
@@ -403,6 +418,7 @@ export const exportFullBackup = () => {
         acceleration: getAccelerationConfig(),
         doubanProxy: getDoubanProxyUrl(),
         doubanProxyMode: getDoubanProxyMode(),
+        fallbackProxy: getFallbackProxyUrl(),
         sourceSortMode: getSourceSortMode(),
         sourceLatencies: getSourceLatencies(),
         preloadNextEnabled: getPreloadNextEnabled(),
@@ -434,6 +450,7 @@ export const importFullBackup = (backup: any) => {
         }
         if (backup.doubanProxyMode) localStorage.setItem(DOUBAN_PROXY_MODE_KEY, backup.doubanProxyMode);
         if (backup.doubanProxy) localStorage.setItem(DOUBAN_PROXY_KEY, backup.doubanProxy);
+        if (typeof backup.fallbackProxy === 'string') localStorage.setItem(FALLBACK_PROXY_KEY, backup.fallbackProxy);
         if (backup.sourceSortMode) localStorage.setItem(SOURCE_SORT_MODE_KEY, backup.sourceSortMode);
         if (backup.sourceLatencies) localStorage.setItem(SOURCE_LATENCIES_KEY, JSON.stringify(backup.sourceLatencies));
         if (typeof backup.preloadNextEnabled === 'boolean') {

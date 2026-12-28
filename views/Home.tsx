@@ -23,6 +23,8 @@ import {
   getDoubanProxyUrl,
   getDoubanProxyMode,
   setDoubanProxyConfig,
+  getFallbackProxyUrl,
+  setFallbackProxyUrl,
   getPreloadNextEnabled,
   setPreloadNextEnabled,
   getSourceSortMode,
@@ -159,6 +161,7 @@ const Home: React.FC<ExtendedHomeProps> = ({
     getDoubanProxyMode() === 'custom' ? getDoubanProxyUrl() : ''
   ));
   const [proxyResolution, setProxyResolution] = useState<ProxyResolution | null>(null);
+  const [fallbackProxyInput, setFallbackProxyInput] = useState(() => getFallbackProxyUrl());
   const [testingProxy, setTestingProxy] = useState(false);
 
   // 预开下一集（后台预加载后3集，每集约30秒）
@@ -569,6 +572,13 @@ const Home: React.FC<ExtendedHomeProps> = ({
     alert('已恢复本地自适应代理');
   };
 
+  const saveFallbackProxy = () => {
+    setFallbackProxyUrl(fallbackProxyInput.trim());
+    clearDoubanProxyCache();
+    refreshProxyStatus();
+    alert(fallbackProxyInput.trim() ? '公共兜底代理已保存' : '已关闭公共兜底代理（仅使用本地/主机代理）');
+  };
+
   const testDoubanProxy = async () => {
     if (testingProxy) return;
     setTestingProxy(true);
@@ -576,21 +586,30 @@ const Home: React.FC<ExtendedHomeProps> = ({
       const resolution = await resolveDoubanProxy(true);
       setProxyResolution(resolution);
       if (resolution.kind === 'direct') {
-        alert('当前为直连模式（no-referrer），不经过代理。');
+        alert('当前为直连模式（无 Referer），豆瓣图片通常返回 418，请改用「本地自适应」或「自定义代理」。');
         return;
       }
       const testImage = 'https://img9.doubanio.com/view/photo/s_ratio_poster/public/p480747492.webp';
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 6000);
+      const timer = setTimeout(() => controller.abort(), 8000);
       const res = await fetch(resolution.buildUrl(testImage), { signal: controller.signal });
       clearTimeout(timer);
-      if (res.ok) {
-        alert(`代理测试成功：${resolution.label}`);
+      if (!res.ok) {
+        alert(`代理返回 HTTP ${res.status}：${resolution.label}`);
+        return;
+      }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      const isImage = (buf.length > 100 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) // WebP/RIFF
+        || (buf.length > 100 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) // PNG
+        || (buf.length > 100 && buf[0] === 0xff && buf[1] === 0xd8) // JPEG
+        || (buf.length > 100 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46); // GIF
+      if (isImage) {
+        alert(`代理测试成功（图片二进制正常，${buf.length} 字节）：${resolution.label}`);
       } else {
-        alert(`代理返回 HTTP ${res.status}：${resolution.label}（图片可能仍可通过直连加载）`);
+        alert(`代理返回内容不是有效图片（${buf.length} 字节）：${resolution.label}。请检查部署的平台是否已更新 /api/proxy 文件。`);
       }
     } catch (e) {
-      alert('代理测试失败：未检测到可用代理，将自动降级为直连（no-referrer）');
+      alert('代理测试失败：未检测到可用代理，将尝试公共兜底代理或直连');
     } finally {
       setTestingProxy(false);
     }
@@ -1188,18 +1207,28 @@ const Home: React.FC<ExtendedHomeProps> = ({
                                 </div>
                             </div>
                         )}
+                        {doubanProxyMode === 'auto' && (
+                            <div>
+                                <label className="block text-xs font-bold text-gray-400 mb-1">公共兜底代理（仅本地/主机代理均不可用时启用，清空即关闭）</label>
+                                <div className="flex space-x-2">
+                                    <input type="text" value={fallbackProxyInput} onChange={e => setFallbackProxyInput(e.target.value)} placeholder="留空则不使用公共兜底" className="flex-1 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-pink-500" />
+                                    <button onClick={saveFallbackProxy} className="px-3 py-2 bg-gray-600 text-white rounded-lg text-xs font-bold">保存</button>
+                                </div>
+                            </div>
+                        )}
                         <div className="flex flex-wrap justify-between items-center gap-2 pt-1">
                             <p className="text-[10px] text-gray-400 flex items-center space-x-1">
                                 <Icon name={proxyResolution?.kind === 'direct' ? 'cloud_off' : 'lan'} className="text-xs" />
                                 <span>当前识别：{proxyResolution ? proxyResolution.label : '检测中...'}</span>
                             </p>
                             <div className="flex items-center space-x-3">
+                                <button onClick={refreshProxyStatus} className="text-[10px] text-gray-500 hover:underline">重新检测</button>
                                 <button onClick={testDoubanProxy} disabled={testingProxy} className="text-[10px] text-pink-500 font-bold hover:underline disabled:opacity-50">{testingProxy ? '测试中...' : '测试代理'}</button>
                                 <button onClick={resetDoubanProxy} className="text-[10px] text-blue-500 hover:underline">恢复本地默认</button>
                             </div>
                         </div>
                         <p className="text-[10px] text-gray-400 leading-relaxed">
-                            本地自适应会自动识别：网页部署用当前主机 /api/proxy；本地运行 <code className="bg-gray-100 dark:bg-slate-900 px-1 rounded">npm run proxy</code> 后自动探测 127.0.0.1:3000（局域网主机亦可访问）；均不可用时直连（no-referrer）。默认不再使用第三方 cfkua 节点。
+                            本地自适应按顺序识别：Electron 内置代理 → 当前部署主机同源 <code className="bg-gray-100 dark:bg-slate-900 px-1 rounded">/api/proxy</code>（Vercel / Cloudflare Pages 需部署最新 api、functions 文件）→ 本机 <code className="bg-gray-100 dark:bg-slate-900 px-1 rounded">npm run proxy</code>（127.0.0.1:3000）→ 公共兜底代理。豆瓣图片无 Referer 会返回 418，不建议选「直连」。
                         </p>
                     </div>
                 </div>

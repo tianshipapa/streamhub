@@ -2,6 +2,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Movie, ViewState } from '../types';
 import { Icon } from './Icon';
+import { getFallbackProxyUrl } from '../utils/storage';
+import { buildProxyFromUrl } from '../utils/proxy';
+
+const extractDoubanOrigin = (url: string): string => {
+  if (!url) return '';
+  try {
+    const m = decodeURIComponent(url).match(/https?:\/\/[^\/?#\s]*doubanio\.com\/[^?#\s]*/i);
+    return m ? m[0] : '';
+  } catch (e) { return ''; }
+};
 
 interface MovieCardProps {
   movie: Movie;
@@ -16,14 +26,14 @@ const MovieCard: React.FC<MovieCardProps> = ({ movie, viewType, onClick, progres
   
   const [imgSrc, setImgSrc] = useState<string>(movie.image);
   const [hasError, setHasError] = useState(false);
-  const [retriedDirect, setRetriedDirect] = useState(false);
+  const triedImagesRef = useRef<Set<string>>(new Set());
   const [showSourceSelector, setShowSourceSelector] = useState(false);
   const selectorRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setImgSrc(movie.image);
     setHasError(false);
-    setRetriedDirect(false);
+    triedImagesRef.current = new Set([movie.image]);
   }, [movie.image]);
 
   useEffect(() => {
@@ -36,10 +46,18 @@ const MovieCard: React.FC<MovieCardProps> = ({ movie, viewType, onClick, progres
 
   const handleImageError = () => {
     if (hasError) return;
-    // 代理图加载失败时，先降级直连原图（页面已配置 no-referrer）再显示占位图
-    if (!retriedDirect && movie.image && imgSrc !== movie.image && movie.image.includes('doubanio.com')) {
-      setRetriedDirect(true);
-      setImgSrc(movie.image);
+    // 代理图失败时依次尝试公共兜底代理、原图直连，最后才显示占位图
+    const origin = extractDoubanOrigin(movie.image);
+    const candidates: string[] = [];
+    if (origin) {
+      const fallback = getFallbackProxyUrl().trim();
+      if (fallback) candidates.push(buildProxyFromUrl(fallback, 'fallback-public', '').buildUrl(origin));
+      candidates.push(origin);
+    }
+    const next = candidates.find(u => u && !triedImagesRef.current.has(u));
+    if (next) {
+      triedImagesRef.current.add(next);
+      setImgSrc(next);
       return;
     }
     setImgSrc(`https://images.placeholders.dev/?width=300&height=450&text=${encodeURIComponent(movie.title || '暂无封面')}&fontSize=20&bgColor=%231e293b&textColor=%23ffffff`);
