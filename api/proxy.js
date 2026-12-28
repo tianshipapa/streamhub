@@ -18,10 +18,10 @@ export default async function handler(request) {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
     };
 
-    // 如果是豆瓣 API 接口，必须注入 Referer
-    if (targetUrl.includes('douban.com')) {
+    // 豆瓣 API 与图片均需注入 Referer，避免 403
+    if (targetUrl.includes('douban.com') || targetUrl.includes('doubanio.com')) {
       headers['Referer'] = 'https://movie.douban.com/';
-      headers['Host'] = 'movie.douban.com';
+      if (targetUrl.includes('movie.douban.com')) headers['Host'] = 'movie.douban.com';
     }
 
     const response = await fetch(targetUrl, { headers });

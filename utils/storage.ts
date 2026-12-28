@@ -1,5 +1,5 @@
 
-import { Movie, Source } from '../types';
+import { Movie, Source, SourceSortMode, DoubanProxyMode } from '../types';
 
 const HISTORY_KEY = 'streamhub_watch_history';
 const FAVORITES_KEY = 'streamhub_favorites';
@@ -10,11 +10,16 @@ const LAST_SOURCE_KEY = 'streamhub_last_source_api';
 const ACCELERATION_URL_KEY = 'streamhub_acceleration_url';
 const ACCELERATION_ENABLED_KEY = 'streamhub_acceleration_enabled';
 const DOUBAN_PROXY_KEY = 'streamhub_douban_proxy_url';
+const DOUBAN_PROXY_MODE_KEY = 'streamhub_douban_proxy_mode';
+const SOURCE_SORT_MODE_KEY = 'streamhub_source_sort_mode';
+const SOURCE_LATENCIES_KEY = 'streamhub_source_latencies';
 const SKIP_CONFIG_PREFIX = 'streamhub_skip_config_';
 export const PRELOAD_NEXT_ENABLED_KEY = 'streamhub_preload_next_enabled';
 const MAX_HISTORY_ITEMS = 50;
 
-export const DEFAULT_DOUBAN_PROXY = 'https://cfkua.wokaotianshi.eu.org/';
+// 默认不再使用第三方 cfkua 代理，改为本地自适应（同源 /api/proxy / 本机代理 / 直连）
+export const DEFAULT_DOUBAN_PROXY = 'auto';
+const LEGACY_CFKUA_PROXY = 'https://cfkua.wokaotianshi.eu.org/';
 
 // --- Skip Intro/Outro Types ---
 export interface SkipConfig {
@@ -178,6 +183,9 @@ export const resetSourcesToDefault = (): void => {
   localStorage.removeItem(ACCELERATION_URL_KEY);
   localStorage.removeItem(ACCELERATION_ENABLED_KEY);
   localStorage.removeItem(DOUBAN_PROXY_KEY);
+  localStorage.removeItem(DOUBAN_PROXY_MODE_KEY);
+  localStorage.removeItem(SOURCE_SORT_MODE_KEY);
+  localStorage.removeItem(SOURCE_LATENCIES_KEY);
 };
 
 // --- Acceleration Management ---
@@ -193,12 +201,61 @@ export const setAccelerationConfig = (url: string, enabled: boolean): void => {
 };
 
 // --- Douban Proxy Management ---
-export const getDoubanProxyUrl = (): string => {
-  return localStorage.getItem(DOUBAN_PROXY_KEY) || DEFAULT_DOUBAN_PROXY;
+export const getDoubanProxyMode = (): DoubanProxyMode => {
+  try {
+    const mode = localStorage.getItem(DOUBAN_PROXY_MODE_KEY);
+    if (mode === 'auto' || mode === 'direct' || mode === 'custom') return mode;
+    // 兼容旧配置：旧默认 cfkua 视作未显式设置，自动升级为本地自适应；其余旧值保留为自定义代理
+    const legacy = localStorage.getItem(DOUBAN_PROXY_KEY);
+    if (legacy && legacy.trim() && legacy.trim() !== LEGACY_CFKUA_PROXY) {
+      localStorage.setItem(DOUBAN_PROXY_MODE_KEY, 'custom');
+      return 'custom';
+    }
+    return 'auto';
+  } catch (e) { return 'auto'; }
 };
 
+export const getDoubanProxyUrl = (): string => {
+  const mode = getDoubanProxyMode();
+  if (mode === 'custom') return localStorage.getItem(DOUBAN_PROXY_KEY) || DEFAULT_DOUBAN_PROXY;
+  return mode;
+};
+
+export const setDoubanProxyConfig = (mode: DoubanProxyMode, customUrl: string): void => {
+  localStorage.setItem(DOUBAN_PROXY_MODE_KEY, mode);
+  if (mode === 'custom') localStorage.setItem(DOUBAN_PROXY_KEY, customUrl);
+  else localStorage.removeItem(DOUBAN_PROXY_KEY);
+};
+
+// 兼容旧调用入口
 export const setDoubanProxyUrl = (url: string): void => {
-    localStorage.setItem(DOUBAN_PROXY_KEY, url);
+  const trimmed = (url || '').trim();
+  if (!trimmed || trimmed === 'auto' || trimmed === 'direct') {
+    setDoubanProxyConfig(trimmed === 'direct' ? 'direct' : 'auto', '');
+  } else {
+    setDoubanProxyConfig('custom', trimmed);
+  }
+};
+
+// --- 源排序与延迟缓存 ---
+export const getSourceSortMode = (): SourceSortMode => {
+  const mode = localStorage.getItem(SOURCE_SORT_MODE_KEY);
+  return mode === 'latency-asc' || mode === 'latency-desc' ? mode : 'default';
+};
+
+export const setSourceSortMode = (mode: SourceSortMode): void => {
+  localStorage.setItem(SOURCE_SORT_MODE_KEY, mode);
+};
+
+export const getSourceLatencies = (): Record<string, number> => {
+  try {
+    const stored = localStorage.getItem(SOURCE_LATENCIES_KEY);
+    return stored ? JSON.parse(stored) : {};
+  } catch (e) { return {}; }
+};
+
+export const setSourceLatencies = (latencies: Record<string, number>): void => {
+  localStorage.setItem(SOURCE_LATENCIES_KEY, JSON.stringify(latencies));
 };
 
 // --- 预开下一集（后台预加载后3集，每集约30秒） ---
@@ -345,10 +402,13 @@ export const exportFullBackup = () => {
         },
         acceleration: getAccelerationConfig(),
         doubanProxy: getDoubanProxyUrl(),
+        doubanProxyMode: getDoubanProxyMode(),
+        sourceSortMode: getSourceSortMode(),
+        sourceLatencies: getSourceLatencies(),
         preloadNextEnabled: getPreloadNextEnabled(),
         skipConfigs: skipConfigs,
         lastSource: getLastUsedSourceApi(),
-        version: '1.3'
+        version: '1.4'
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -372,7 +432,10 @@ export const importFullBackup = (backup: any) => {
             localStorage.setItem(ACCELERATION_URL_KEY, backup.acceleration.url);
             localStorage.setItem(ACCELERATION_ENABLED_KEY, String(backup.acceleration.enabled));
         }
+        if (backup.doubanProxyMode) localStorage.setItem(DOUBAN_PROXY_MODE_KEY, backup.doubanProxyMode);
         if (backup.doubanProxy) localStorage.setItem(DOUBAN_PROXY_KEY, backup.doubanProxy);
+        if (backup.sourceSortMode) localStorage.setItem(SOURCE_SORT_MODE_KEY, backup.sourceSortMode);
+        if (backup.sourceLatencies) localStorage.setItem(SOURCE_LATENCIES_KEY, JSON.stringify(backup.sourceLatencies));
         if (typeof backup.preloadNextEnabled === 'boolean') {
             localStorage.setItem(PRELOAD_NEXT_ENABLED_KEY, String(backup.preloadNextEnabled));
         }

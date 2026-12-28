@@ -112,3 +112,6 @@ export interface HomeProps {
   savedState: HomeViewState;
   onStateUpdate: (updates: Partial<HomeViewState>) => void;
 }
+
+export type SourceSortMode = 'default' | 'latency-asc' | 'latency-desc';
+export type DoubanProxyMode = 'auto' | 'direct' | 'custom';

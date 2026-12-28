@@ -7,6 +7,7 @@
   "author": "Your Name",
   "scripts": {
     "dev": "vite",
+    "proxy": "node scripts/douban-proxy.mjs",
     "build": "npx vite build",
     "build:single": "npx vite build && node build-inline.mjs",
     "build:android": "npx vite build --outDir android --emptyOutDir=false",
