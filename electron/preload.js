@@ -10,4 +10,11 @@ try {
   const { ipcRenderer } = require('electron');
   window.__STREAMHUB_ELECTRON_DOWNLOAD__ = (url, filename) =>
     ipcRenderer.invoke('streamhub:direct-download', url, filename);
+  window.__STREAMHUB_ELECTRON_DOWNLOAD_SUBSCRIBE__ = (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('streamhub:direct-download-progress', listener);
+    return () => ipcRenderer.removeListener('streamhub:direct-download-progress', listener);
+  };
+  window.__STREAMHUB_ELECTRON_DOWNLOAD_CANCEL__ = (downloadId) =>
+    ipcRenderer.invoke('streamhub:cancel-direct-download', downloadId);
 } catch (e) {}

@@ -177,16 +177,140 @@ export interface DirectDownloadResult {
   message: string;
 }
 
+export interface DownloadProgressDetail {
+  received: number;
+  total: number;
+  speed?: number;
+}
+
+export const formatSpeed = (bytesPerSec?: number): string => {
+  if (!bytesPerSec || bytesPerSec <= 0) return '';
+  if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / 1024 / 1024).toFixed(1)} MB/s`;
+  return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
+};
+
+/** Electron 原生下载：订阅主进程推送的实时进度与完成/取消事件 */
+const downloadViaElectron = (
+  url: string,
+  filename: string,
+  w: any,
+  onProgress?: (percent: number, detail?: DownloadProgressDetail) => void,
+  signal?: AbortSignal
+): Promise<DirectDownloadResult> => new Promise((resolve) => {
+  let downloadId: string | null = null;
+  let settled = false;
+  let unsubscribe: (() => void) | null = null;
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelTimer: ReturnType<typeof setTimeout> | null = null;
+  const earlyEvents: any[] = [];
+
+  const clearTimers = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    if (cancelTimer) clearTimeout(cancelTimer);
+  };
+
+  const finish = (result: DirectDownloadResult) => {
+    if (settled) return;
+    settled = true;
+    clearTimers();
+    if (unsubscribe) { try { unsubscribe(); } catch (e) {} }
+    if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort);
+    resolve(result);
+  };
+
+  const armStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      finish({ ok: true, channel: 'native-electron', message: '下载正在系统后台继续，可稍后在「下载」目录查看文件。' });
+    }, 120000);
+  };
+
+  const handleProgressEvent = (data: any) => {
+    if (!data || !downloadId || data.downloadId !== downloadId) return;
+    const received = Number(data.received || 0);
+    const total = Number(data.total || 0);
+    const percent = typeof data.percent === 'number'
+      ? data.percent
+      : (total > 0 ? Math.min(99, Math.floor((received / total) * 100)) : 0);
+
+    if (data.state === 'completed') {
+      if (onProgress) onProgress(100, { received: received || total, total: total || received });
+      finish({ ok: true, channel: 'native-electron', message: '下载完成，文件已保存到系统「下载」目录。' });
+      return;
+    }
+    if (data.state === 'cancelled') {
+      finish({ ok: false, channel: 'native-electron', message: signal?.aborted ? '已取消直接下载' : '下载已取消或中断。' });
+      return;
+    }
+    if (data.state === 'error' || data.state === 'interrupted') {
+      finish({ ok: false, channel: 'native-electron', message: '原生下载出错或连接中断，请改用「用浏览器下载」重试。' });
+      return;
+    }
+
+    if (onProgress) onProgress(percent, { received, total, speed: data.speed });
+    armStallTimer();
+  };
+
+  const onAbort = () => {
+    if (downloadId && typeof w.__STREAMHUB_ELECTRON_DOWNLOAD_CANCEL__ === 'function') {
+      try { w.__STREAMHUB_ELECTRON_DOWNLOAD_CANCEL__(downloadId); } catch (e) {}
+    }
+    if (!cancelTimer) {
+      cancelTimer = setTimeout(() => finish({ ok: false, channel: 'none', message: '已取消直接下载' }), 1500);
+    }
+  };
+
+  if (typeof w.__STREAMHUB_ELECTRON_DOWNLOAD_SUBSCRIBE__ === 'function') {
+    try {
+      unsubscribe = w.__STREAMHUB_ELECTRON_DOWNLOAD_SUBSCRIBE__((data: any) => {
+        if (settled) return;
+        if (!downloadId) earlyEvents.push(data);
+        else handleProgressEvent(data);
+      });
+    } catch (e) { unsubscribe = null; }
+  }
+
+  if (signal) {
+    if (signal.aborted) { finish({ ok: false, channel: 'none', message: '已取消直接下载' }); return; }
+    if (signal.addEventListener) signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  Promise.resolve(w.__STREAMHUB_ELECTRON_DOWNLOAD__(url, filename))
+    .then((res: any) => {
+      if (settled) return;
+      if (res && typeof res === 'object' && res.downloadId) {
+        downloadId = String(res.downloadId);
+        const matched = earlyEvents.filter(ev => ev && ev.downloadId === downloadId);
+        earlyEvents.length = 0;
+        matched.forEach(handleProgressEvent);
+        armStallTimer();
+        return;
+      }
+      // 兼容旧版仅返回 boolean 的主进程桥：无法推送进度时退回应用内流式下载
+      if (unsubscribe) { try { unsubscribe(); } catch (e) {} }
+      unsubscribe = null;
+      if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort);
+      if (res === true) {
+        finish({ ok: true, channel: 'native-electron', message: '已开始下载，文件将保存到默认下载目录。' });
+      } else {
+        finish({ ok: false, channel: 'none', message: '__FALLBACK_FETCH__' });
+      }
+    })
+    .catch(() => {
+      finish({ ok: false, channel: 'none', message: '__FALLBACK_FETCH__' });
+    });
+});
+
 /**
  * 直接下载（不依赖外部浏览器）：
  * 1) Android WebView 原生 DownloadManager 桥（电视盒子无浏览器时仍可下载）
- * 2) Electron 主进程原生下载桥
- * 3) 应用内 fetch + Blob 下载（优先经同源 /api/proxy 绕过 CORS），不打开新标签页
+ * 2) Electron 主进程原生下载桥（带实时进度推送）
+ * 3) 应用内 fetch 流式下载（优先直连 URL，失败再走同源 /api/proxy），带实时进度与闲置超时保护
  */
 export const triggerDirectDownload = async (
   url: string,
   filename: string,
-  onProgress?: (percent: number) => void,
+  onProgress?: (percent: number, detail?: DownloadProgressDetail) => void,
   signal?: AbortSignal
 ): Promise<DirectDownloadResult> => {
   if (signal?.aborted) return { ok: false, channel: 'none', message: '已取消直接下载' };
@@ -202,39 +326,41 @@ export const triggerDirectDownload = async (
   }
 
   if (typeof w.__STREAMHUB_ELECTRON_DOWNLOAD__ === 'function') {
-    try {
-      const ok = await w.__STREAMHUB_ELECTRON_DOWNLOAD__(url, filename);
-      if (ok !== false) {
-        return { ok: true, channel: 'native-electron', message: '已开始下载，文件将保存到默认下载目录。' };
-      }
-    } catch (e) {
-      // 继续尝试应用内下载
-    }
+    const nativeRes = await downloadViaElectron(url, filename, w, onProgress, signal);
+    if (nativeRes.message !== '__FALLBACK_FETCH__') return nativeRes;
+    if (signal?.aborted) return { ok: false, channel: 'none', message: '已取消直接下载' };
   }
 
-  const candidates: string[] = [];
+  const candidates: string[] = [url];
   try {
+    // 直连优先；同源代理仅作兜底（本地代理有 8MB 上限，静态站点可能返回 HTML 页面）
     if (/^https?:$/.test(w.location.protocol) && w.location.origin && w.location.origin !== 'null') {
       candidates.push(`/api/proxy?url=${encodeURIComponent(url)}`);
     }
   } catch (e) {}
-  candidates.push(url);
+
+  const isHtmlFile = /\.html?$/i.test(filename);
 
   for (const candidate of candidates) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const onAbort = () => controller?.abort();
+    if (signal && signal.addEventListener) signal.addEventListener('abort', onAbort, { once: true });
+    // 闲置超时：只有连续 30 秒没有任何数据到达才中断，避免大文件下载中途被固定 45 秒超时掐断
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => controller?.abort(), 30000);
+    };
+    resetIdleTimer();
+
     try {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const onAbort = () => controller?.abort();
-      if (signal && signal.addEventListener) signal.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => controller?.abort(), 45000);
-      let resp: Response;
-      try {
-        resp = await fetch(candidate, { signal: controller?.signal, cache: 'no-store' });
-      } finally {
-        clearTimeout(timer);
-        if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort);
-      }
+      const resp = await fetch(candidate, { signal: controller?.signal, cache: 'no-store' });
       if (signal?.aborted) return { ok: false, channel: 'none', message: '已取消直接下载' };
       if (!resp.ok) continue;
+
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      // 过滤 HTML 页面（静态托管 SPA 回退）或 JSON 错误响应，避免误存为 .exe/.apk
+      if (!isHtmlFile && (contentType.includes('text/html') || contentType.includes('application/json'))) continue;
 
       const total = Number(resp.headers.get('content-length') || 0);
       let blob: Blob;
@@ -242,24 +368,35 @@ export const triggerDirectDownload = async (
         const reader = resp.body.getReader();
         const chunks: Uint8Array[] = [];
         let received = 0;
+        let lastNotify = 0;
+        const startedAt = Date.now();
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          resetIdleTimer();
           if (value) {
             chunks.push(value);
             received += value.length;
-            if (total && onProgress) onProgress(Math.min(99, Math.round((received / total) * 100)));
+            const now = Date.now();
+            if (onProgress && (now - lastNotify >= 200 || (total > 0 && received >= total))) {
+              lastNotify = now;
+              const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
+              const percent = total > 0 ? Math.min(99, Math.floor((received / total) * 100)) : 0;
+              onProgress(percent, { received, total, speed: Math.round(received / elapsedSec) });
+            }
           }
         }
-        blob = new Blob(chunks as any, { type: resp.headers.get('content-type') || 'application/octet-stream' });
+        blob = new Blob(chunks as any, { type: contentType || 'application/octet-stream' });
       } else if (typeof resp.blob === 'function') {
         blob = await resp.blob();
       } else {
         const buf = await resp.arrayBuffer();
-        blob = new Blob([buf], { type: resp.headers.get('content-type') || 'application/octet-stream' });
+        blob = new Blob([buf], { type: contentType || 'application/octet-stream' });
       }
-      // 过滤代理返回的 HTML 错误页
+      if (signal?.aborted) return { ok: false, channel: 'none', message: '已取消直接下载' };
+      // 二次兜底：避免小错误页或 HTML 页面被保存成安装包
       if (blob.size < 1024) continue;
+      if (!isHtmlFile && (blob.type || '').toLowerCase().includes('text/html')) continue;
 
       const objUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -270,16 +407,20 @@ export const triggerDirectDownload = async (
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
-      if (onProgress) onProgress(100);
+      if (onProgress) onProgress(100, { received: blob.size, total: blob.size });
       return { ok: true, channel: 'blob', message: '已开始直接下载，无需打开浏览器。' };
     } catch (e) {
+      if (signal?.aborted) return { ok: false, channel: 'none', message: '已取消直接下载' };
       // 该通道不可用（CORS/网络/超时），尝试下一候选
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort);
     }
   }
 
   return {
     ok: false,
     channel: 'none',
-    message: '当前设备无法直接下载（加速地址限制跨域且无本地代理），请改用「用浏览器下载」或复制地址。'
+    message: '当前设备无法直接下载（加速地址限制跨域或网络中断），请改用「用浏览器下载」或复制地址。'
   };
 };

@@ -62,26 +62,79 @@ function createWindow() {
   }
 }
 
-// 原生直接下载：不打开外部浏览器，保存到默认下载目录（供无浏览器/受限 WebView 场景使用）
+// 原生直接下载：不打开外部浏览器，保存到默认下载目录；实时向渲染进程推送进度
+const activeDownloads = new Map();
+let downloadSeq = 0;
+
 ipcMain.handle('streamhub:direct-download', (event, url, filename) => {
   return new Promise((resolve) => {
-    if (!/^https?:\/\//i.test(String(url || ''))) return resolve(false);
+    if (!/^https?:\/\//i.test(String(url || ''))) return resolve({ ok: false });
+    const sender = event.sender;
+    const downloadId = `dl_${Date.now()}_${++downloadSeq}`;
     let settled = false;
-    const finish = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+    const finish = (payload) => { if (!settled) { settled = true; resolve(payload); } };
+
+    const pushProgress = (data) => {
+      try {
+        if (!sender.isDestroyed()) sender.send('streamhub:direct-download-progress', { downloadId, ...data });
+      } catch (e) {}
+    };
+
     const onWillDownload = (evt, item) => {
       session.defaultSession.removeListener('will-download', onWillDownload);
       const safeName = String(filename || item.getFilename() || 'StreamHub-download').replace(/[^a-zA-Z0-9._-]/g, '_');
       try { item.setSavePath(path.join(app.getPath('downloads'), safeName)); } catch (e) {}
-      item.once('done', () => finish(true));
-      item.once('error', () => finish(false));
+      activeDownloads.set(downloadId, item);
+      const startedAt = Date.now();
+
+      const sendStats = (state) => {
+        const received = item.getReceivedBytes();
+        const total = item.getTotalBytes();
+        const elapsedSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
+        pushProgress({
+          state,
+          received,
+          total,
+          speed: state === 'progressing' ? Math.round(received / elapsedSec) : 0,
+          percent: state === 'completed' ? 100 : (total > 0 ? Math.min(99, Math.floor((received / total) * 100)) : 0)
+        });
+      };
+
+      item.on('updated', () => sendStats('progressing'));
+      item.once('done', (_e, state) => {
+        activeDownloads.delete(downloadId);
+        sendStats(state);
+      });
+      item.once('error', () => {
+        activeDownloads.delete(downloadId);
+        sendStats('error');
+      });
+
+      sendStats('progressing');
+      finish({ ok: true, downloadId });
     };
+
     session.defaultSession.on('will-download', onWillDownload);
-    session.defaultSession.downloadURL(url);
+    try {
+      session.defaultSession.downloadURL(url);
+    } catch (e) {
+      session.defaultSession.removeListener('will-download', onWillDownload);
+      finish({ ok: false });
+      return;
+    }
     setTimeout(() => {
       session.defaultSession.removeListener('will-download', onWillDownload);
-      finish(false);
+      finish({ ok: false });
     }, 15000);
   });
+});
+
+ipcMain.handle('streamhub:cancel-direct-download', (_event, downloadId) => {
+  const item = activeDownloads.get(downloadId);
+  if (!item) return false;
+  try { item.cancel(); } catch (e) {}
+  activeDownloads.delete(downloadId);
+  return true;
 });
 
 app.whenReady().then(async () => {
