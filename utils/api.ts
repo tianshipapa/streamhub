@@ -18,7 +18,7 @@ interface ProxyConfig {
 const PROXIES: ProxyConfig[] = [
   // Electron 或 HBuilderX (App) 环境下优先使用直连
   ...(isElectron || isHBuilder ? [{ url: '', type: 'append' }] as ProxyConfig[] : []),
-  // Web 环境下优先同源本地代理，其次公共兜底代理
+  // Web 环境下优先同源本地代理，其次公共兜底代理（纯静态空间无函数时生效）
   { url: '/api/proxy?url=', type: 'query' },
   { url: 'https://cfkua.wokaotianshi.eu.org/', type: 'append' },
   // 以下公共代理作为备用，移除 corsproxy.io（部分地区连接困难）

@@ -143,7 +143,6 @@ const Home: React.FC<ExtendedHomeProps> = ({
   const [isCheckingSources, setIsCheckingSources] = useState(false);
   const [checkProgress, setCheckProgress] = useState({ current: 0, total: 0, name: '' });
   const [checkInterrupted, setCheckInterrupted] = useState(false);
-  const [checkMode, setCheckMode] = useState<'check' | 'latency' | null>(null);
   const [maintenanceStats, setMaintenanceStats] = useState<MaintenanceStats | null>(null);
   const checkAbortRef = useRef<AbortController | null>(null);
 
@@ -340,7 +339,6 @@ const Home: React.FC<ExtendedHomeProps> = ({
     const controller = new AbortController();
     checkAbortRef.current = controller;
     setIsCheckingSources(true);
-    setCheckMode('check');
     setCheckInterrupted(false);
     setMaintenanceStats(null);
 
@@ -348,12 +346,11 @@ const Home: React.FC<ExtendedHomeProps> = ({
     if (total === 0) {
       checkAbortRef.current = null;
       setIsCheckingSources(false);
-      setCheckMode(null);
       alert('当前没有源站可供检测');
       return;
     }
 
-    setCheckProgress({ current: 0, total, name: '准备开始全量扫描...' });
+    setCheckProgress({ current: 0, total, name: '准备开始源站测速...' });
 
     const seenApis = new Set<string>();
     const workingSources: Source[] = [];
@@ -367,7 +364,7 @@ const Home: React.FC<ExtendedHomeProps> = ({
     for (let i = 0; i < total; i++) {
       if (controller.signal.aborted) break;
       const s = allSources[i];
-      setCheckProgress({ current: i + 1, total, name: `检测: ${s.name}` });
+      setCheckProgress({ current: i + 1, total, name: `测速: ${s.name}` });
 
       if (seenApis.has(s.api)) {
         duplicatesCount++;
@@ -404,12 +401,11 @@ const Home: React.FC<ExtendedHomeProps> = ({
     setSourceLatencies(latencies);
     checkAbortRef.current = null;
     setIsCheckingSources(false);
-    setCheckMode(null);
 
     if (controller.signal.aborted) {
       // 中断后不生成清理计划，避免用部分结果误删/禁用未检测的源
       setCheckInterrupted(true);
-      setCheckProgress({ current: checkedCount, total, name: '检测已中断' });
+      setCheckProgress({ current: checkedCount, total, name: '测速已中断' });
       return;
     }
 
@@ -421,62 +417,12 @@ const Home: React.FC<ExtendedHomeProps> = ({
         deadApis: deadApis,
         duplicateApis: duplicateApis
     });
-    setCheckProgress({ current: total, total, name: '检测完成' });
-  };
-
-  // 单独测速：只探测当前可用源，采集延迟用于排序，可随时中断
-  const runLatencyTest = async () => {
-    if (isCheckingSources) return;
-    const targets = sources;
-    if (targets.length === 0) {
-      alert('当前没有可用源可供测速');
-      return;
-    }
-    const controller = new AbortController();
-    checkAbortRef.current = controller;
-    setIsCheckingSources(true);
-    setCheckMode('latency');
-    setCheckInterrupted(false);
-    setMaintenanceStats(null);
-    setCheckProgress({ current: 0, total: targets.length, name: '准备开始延迟测速...' });
-
-    const latencies: Record<string, number> = { ...sourceLatencies };
-    let done = 0;
-
-    for (const s of targets) {
-      if (controller.signal.aborted) break;
-      setCheckProgress({ current: done + 1, total: targets.length, name: `测速: ${s.name}` });
-      const linked = createLinkedSignal(controller, 6000);
-      try {
-        const { result, latency } = await probeSource(s, linked.signal);
-        linked.clear();
-        if (controller.signal.aborted) break;
-        latencies[s.api] = isHealthyResponse(result) ? latency : -1;
-      } catch (err) {
-        linked.clear();
-        if (controller.signal.aborted) break;
-        latencies[s.api] = -1;
-      }
-      done++;
-    }
-
-    setSourceLatenciesState(latencies);
-    setSourceLatencies(latencies);
-    checkAbortRef.current = null;
-    setIsCheckingSources(false);
-    setCheckMode(null);
-
-    if (controller.signal.aborted) {
-      setCheckInterrupted(true);
-      setCheckProgress({ current: done, total: targets.length, name: '测速已中断' });
-    } else {
-      setCheckProgress({ current: targets.length, total: targets.length, name: '测速完成' });
-    }
+    setCheckProgress({ current: total, total, name: '测速完成' });
   };
 
   const confirmCleanup = () => {
       if (!maintenanceStats) return;
-      if (confirm(`检测完成！\n- 发现失效源: ${maintenanceStats.dead} 个\n- 发现重复项: ${maintenanceStats.duplicates} 个\n\n是否应用清理计划？`)) {
+      if (confirm(`测速完成！\n- 发现失效源: ${maintenanceStats.dead} 个\n- 发现重复项: ${maintenanceStats.duplicates} 个\n\n是否应用清理计划？`)) {
           const finalCustoms = maintenanceStats.cleanedList.filter(s => s.isCustom);
           onUpdateCustomSources(finalCustoms);
           onUpdateDisabledSources(maintenanceStats.deadApis);
@@ -996,38 +942,24 @@ const Home: React.FC<ExtendedHomeProps> = ({
                     </div>
                 </div>
 
-                {/* 操作栏 */}
+                {/* 操作栏：健康检测与延迟测速合并为一个测速入口 */}
                 <div className="flex flex-wrap gap-3 mb-4">
                     <button 
                         onClick={runSourceCheck} 
                         disabled={isCheckingSources}
                         className={`flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm transition-all shadow-sm ${isCheckingSources ? 'bg-gray-100 text-gray-400 cursor-not-allowed' : 'bg-blue-600 text-white hover:bg-blue-700'}`}
                     >
-                        {isCheckingSources && checkMode === 'check' ? <Icon name="sync" className="animate-spin" /> : <Icon name="health_and_safety" />}
-                        <span>{isCheckingSources && checkMode === 'check' ? '正在全量检测...' : '一键健康检测'}</span>
+                        {isCheckingSources ? <Icon name="sync" className="animate-spin" /> : <Icon name="speed" />}
+                        <span>{isCheckingSources ? '正在测速...' : '一键测速（检测 + 延迟）'}</span>
                     </button>
 
-                    {isCheckingSources ? (
+                    {isCheckingSources && (
                         <button
                             onClick={stopSourceCheck}
                             className="flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm bg-red-600 text-white hover:bg-red-700 transition-all shadow-sm"
                         >
                             <Icon name="stop_circle" />
-                            <span>中断检测</span>
-                        </button>
-                    ) : (
-                        <button
-                            onClick={runLatencyTest}
-                            className="flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 transition-all"
-                        >
-                            <Icon name="speed" />
-                            <span>延迟测速</span>
-                        </button>
-                    )}
-                    
-                    {maintenanceStats && !isCheckingSources && (
-                        <button onClick={confirmCleanup} className="flex items-center space-x-2 px-5 py-2.5 rounded-lg font-bold text-sm bg-green-600 text-white hover:bg-green-700 transition-all shadow-sm animate-fadeIn">
-                             <Icon name="cleaning_services" /><span>应用清理计划</span>
+                            <span>中断测速</span>
                         </button>
                     )}
                     
@@ -1042,20 +974,35 @@ const Home: React.FC<ExtendedHomeProps> = ({
                     )}
                 </div>
 
-                {/* 源排序：按延迟从低到高/从高到低，恢复默认即切换项顺序 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-5 px-3 py-2 bg-gray-50 dark:bg-slate-900/50 rounded-lg border border-gray-100 dark:border-gray-700">
-                    <div className="flex items-center space-x-2 text-[11px] text-gray-500 dark:text-gray-400">
-                        <Icon name="sort" className="text-sm text-blue-500" />
-                        <span>源排序</span>
-                        <span className="text-gray-400">（默认按源列表切换项顺序）</span>
+                {/* 测速结果：应用清理计划 + 按延迟排序设置 */}
+                {maintenanceStats && !isCheckingSources && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 mb-5 px-4 py-3 rounded-lg bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800/50 animate-fadeIn">
+                        <div className="flex flex-wrap items-center space-x-3 text-xs font-bold text-blue-700 dark:text-blue-300">
+                            <Icon name="speed" className="text-sm" />
+                            <span>测速完成</span>
+                            <span className="text-green-600 dark:text-green-400">正常 {maintenanceStats.cleanedList.length}</span>
+                            <span className="text-red-500 dark:text-red-400">失效 {maintenanceStats.dead}</span>
+                            <span className="text-orange-500 dark:text-orange-400">重复 {maintenanceStats.duplicates}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3">
+                            <button onClick={confirmCleanup} className="flex items-center space-x-2 px-4 py-2 rounded-lg font-bold text-xs bg-green-600 text-white hover:bg-green-700 transition-all shadow-sm">
+                                <Icon name="cleaning_services" /><span>应用清理计划</span>
+                            </button>
+                            <div className="flex items-center space-x-2">
+                                <span className="text-[11px] font-bold text-gray-500 dark:text-gray-400 flex items-center space-x-1">
+                                    <Icon name="sort" className="text-sm text-blue-500" />
+                                    <span>按延迟排序</span>
+                                </span>
+                                <SortControl value={sourceSort} onChange={changeSourceSort} />
+                            </div>
+                        </div>
                     </div>
-                    <SortControl value={sourceSort} onChange={changeSourceSort} />
-                </div>
+                )}
 
                 {/* 进度条 */}
                 {isCheckingSources && (
                      <div className="mb-6 bg-gray-100 dark:bg-slate-700 rounded-full h-4 overflow-hidden relative">
-                         <div className={`h-full transition-all duration-300 relative overflow-hidden ${checkMode === 'latency' ? 'bg-indigo-500' : 'bg-blue-500'}`} style={{ width: `${checkProgress.total > 0 ? (checkProgress.current / checkProgress.total) * 100 : 0}%` }}>
+                         <div className="h-full bg-blue-500 transition-all duration-300 relative overflow-hidden" style={{ width: `${checkProgress.total > 0 ? (checkProgress.current / checkProgress.total) * 100 : 0}%` }}>
                               <div className="absolute inset-0 bg-white/20 animate-pulse"></div>
                          </div>
                          <div className="absolute inset-0 flex items-center justify-center text-[9px] font-bold text-gray-600 dark:text-gray-300">
