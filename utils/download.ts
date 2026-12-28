@@ -33,7 +33,7 @@ export const RELEASE_PAGE_URL = 'https://github.com/wokaotianshi123/streamhub/re
 export const GITHUB_ACCEL_PREFIXES = [
   { url: 'https://ghproxy.net/', label: 'ghproxy.net' },
   { url: 'https://ghproxy.xyz/', label: 'ghproxy.xyz' },
-  { url: 'https://cfkua.wokaotianshi.eu.org/', label: 'cfkua' },
+  { url: 'https://fastgit.cc/', label: 'fastgit.cc' },
   { url: 'https://ghproxy.vip/', label: 'ghproxy.vip' },
   { url: 'https://ghproxy.link/', label: 'ghproxy.link' }
 ];
@@ -169,4 +169,117 @@ export const pickFastestPrefix = (results: SpeedTestResult[]): SpeedTestResult |
   const usable = results.filter(r => typeof r.latencyMs === 'number' && r.latencyMs !== null);
   if (usable.length === 0) return null;
   return [...usable].sort((a, b) => (a.latencyMs || 0) - (b.latencyMs || 0))[0];
+};
+
+export interface DirectDownloadResult {
+  ok: boolean;
+  channel: 'native-android' | 'native-electron' | 'blob' | 'none';
+  message: string;
+}
+
+/**
+ * 直接下载（不依赖外部浏览器）：
+ * 1) Android WebView 原生 DownloadManager 桥（电视盒子无浏览器时仍可下载）
+ * 2) Electron 主进程原生下载桥
+ * 3) 应用内 fetch + Blob 下载（优先经同源 /api/proxy 绕过 CORS），不打开新标签页
+ */
+export const triggerDirectDownload = async (
+  url: string,
+  filename: string,
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
+): Promise<DirectDownloadResult> => {
+  if (signal?.aborted) return { ok: false, channel: 'none', message: '已取消直接下载' };
+  const w = window as any;
+
+  if (w.StreamHubNative && typeof w.StreamHubNative.download === 'function') {
+    try {
+      w.StreamHubNative.download(url, filename);
+      return { ok: true, channel: 'native-android', message: '已交给系统下载管理器，可在「下载」中查看进度。' };
+    } catch (e) {
+      // 原生桥失败，继续尝试应用内下载
+    }
+  }
+
+  if (typeof w.__STREAMHUB_ELECTRON_DOWNLOAD__ === 'function') {
+    try {
+      const ok = await w.__STREAMHUB_ELECTRON_DOWNLOAD__(url, filename);
+      if (ok !== false) {
+        return { ok: true, channel: 'native-electron', message: '已开始下载，文件将保存到默认下载目录。' };
+      }
+    } catch (e) {
+      // 继续尝试应用内下载
+    }
+  }
+
+  const candidates: string[] = [];
+  try {
+    if (/^https?:$/.test(w.location.protocol) && w.location.origin && w.location.origin !== 'null') {
+      candidates.push(`/api/proxy?url=${encodeURIComponent(url)}`);
+    }
+  } catch (e) {}
+  candidates.push(url);
+
+  for (const candidate of candidates) {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const onAbort = () => controller?.abort();
+      if (signal && signal.addEventListener) signal.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => controller?.abort(), 45000);
+      let resp: Response;
+      try {
+        resp = await fetch(candidate, { signal: controller?.signal, cache: 'no-store' });
+      } finally {
+        clearTimeout(timer);
+        if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort);
+      }
+      if (signal?.aborted) return { ok: false, channel: 'none', message: '已取消直接下载' };
+      if (!resp.ok) continue;
+
+      const total = Number(resp.headers.get('content-length') || 0);
+      let blob: Blob;
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.length;
+            if (total && onProgress) onProgress(Math.min(99, Math.round((received / total) * 100)));
+          }
+        }
+        blob = new Blob(chunks as any, { type: resp.headers.get('content-type') || 'application/octet-stream' });
+      } else if (typeof resp.blob === 'function') {
+        blob = await resp.blob();
+      } else {
+        const buf = await resp.arrayBuffer();
+        blob = new Blob([buf], { type: resp.headers.get('content-type') || 'application/octet-stream' });
+      }
+      // 过滤代理返回的 HTML 错误页
+      if (blob.size < 1024) continue;
+
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = filename;
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
+      if (onProgress) onProgress(100);
+      return { ok: true, channel: 'blob', message: '已开始直接下载，无需打开浏览器。' };
+    } catch (e) {
+      // 该通道不可用（CORS/网络/超时），尝试下一候选
+    }
+  }
+
+  return {
+    ok: false,
+    channel: 'none',
+    message: '当前设备无法直接下载（加速地址限制跨域且无本地代理），请改用「用浏览器下载」或复制地址。'
+  };
 };

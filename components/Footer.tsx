@@ -11,7 +11,14 @@ const Footer: React.FC<FooterProps> = ({ currentView }) => {
   const linksRef = useRef<(HTMLElement | null)[]>([]);
   const [showDownload, setShowDownload] = useState(false);
 
+  const handleCloseDownload = () => {
+    setShowDownload(false);
+    // 电视端关闭弹窗后把焦点还给触发按钮，避免遥控器焦点丢失
+    setTimeout(() => linksRef.current[2]?.focus(), 60);
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent, index: number) => {
+    if (showDownload) return;
     const totalLinks = 3;
     if (e.key === 'ArrowRight') {
       e.preventDefault();
@@ -75,7 +82,7 @@ const Footer: React.FC<FooterProps> = ({ currentView }) => {
           </div>
         )}
       </div>
-      <DownloadModal open={showDownload} onClose={() => setShowDownload(false)} />
+      <DownloadModal open={showDownload} onClose={handleCloseDownload} />
     </footer>
   );
 };

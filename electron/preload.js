@@ -4,3 +4,10 @@ try {
     window.__STREAMHUB_LOCAL_PROXY__ = process.env.STREAMHUB_LOCAL_PROXY;
   }
 } catch (e) {}
+
+// 原生直接下载桥：供「直接下载」按钮调用，不依赖外部浏览器
+try {
+  const { ipcRenderer } = require('electron');
+  window.__STREAMHUB_ELECTRON_DOWNLOAD__ = (url, filename) =>
+    ipcRenderer.invoke('streamhub:direct-download', url, filename);
+} catch (e) {}
