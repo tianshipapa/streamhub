@@ -276,31 +276,44 @@ export const setSourceLatencies = (latencies: Record<string, number>): void => {
 };
 
 // --- 源分组管理 ---
-export type SourceGroupKind = 'movie' | 'short' | 'adult';
+// 智能分组只分「影视」与「成人」两类（短剧不再单独成组，归入影视）
+export type SourceGroupKind = 'movie' | 'adult';
 
 export const SOURCE_GROUP_KIND_META: { kind: SourceGroupKind; name: string; icon: string; keywords: string[] }[] = [
   {
     kind: 'movie',
     name: '影视',
     icon: 'movie',
-    keywords: ['影视', '电影', '电视剧', '剧集', '影院', '片库', '动漫', '综艺', '纪录片', '蓝光', '高清', '4k', '8k', 'hdr', '资源', '线路', '采集']
-  },
-  {
-    kind: 'short',
-    name: '短剧',
-    icon: 'smart_display',
-    keywords: ['短剧', '微短剧', '竖屏', '小程序', '爽剧', '逆袭', '霸总', '短剧场']
+    keywords: ['影视', '电影', '电视剧', '剧集', '影院', '片库', '动漫', '综艺', '纪录片', '蓝光', '高清', '4k', '8k', 'hdr', '资源', '线路', '采集', '短剧']
   },
   {
     kind: 'adult',
     name: '成人',
     icon: 'no_adult_content',
-    keywords: ['成人', '福利', '伦理', '写真', '情色', '三级', '里番', '无码', '有码', '麻豆', '蜜桃', '果冻', '天美', '乌鸦', 'swag', '18+', '18禁', '限制级', '未删减']
+    keywords: ['成人', '福利', '情色', '三级', '里番', '无码', '有码', '麻豆', '蜜桃', '果冻', '天美', '乌鸦', 'swag', '18+', '18禁', '限制级', '未删减', '人妻', '女优', '乱伦', '强奸', '多人群交', '萝莉', '美乳', '巨乳', '制服诱惑', '美女主播', '国产自拍', '女同性爱', 'sm调教', 'av解说']
   }
 ];
 
-// 分类优先级：成人 > 短剧 > 影视，避免「伦理剧」等关键词被误判到影视
-const SOURCE_GROUP_CLASSIFY_ORDER: SourceGroupKind[] = ['adult', 'short', 'movie'];
+// 分类关键词（按源站实际分类名设计）：强成人词权重 2，弱成人词权重 1
+const ADULT_STRONG_CATEGORY_KEYWORDS = [
+  '无码', '有码', '麻豆', '三级', '制服诱惑', '美女主播', '国产自拍', '熟女人妻', '萝莉',
+  '女同性爱', '多人群交', '美乳', '巨乳', '强奸', '乱伦', '女优', '成人', '情色', '福利',
+  '里番', '写真', '18禁', '18+', '限制级', '未删减', '丝袜', '性爱', '偷拍', '艳照',
+  'sm调教', 'av解说', '人妻', '诱惑', '快感', '春药', '出轨'
+];
+
+const ADULT_WEAK_CATEGORY_KEYWORDS = ['伦理', '中文字幕', 'ai换脸', 'ai视频', '擦边', '欧美系列', '网红头条', '网曝黑料', '抖音视频'];
+
+const MOVIE_CATEGORY_KEYWORDS = [
+  '电影', '连续剧', '电视剧', '剧集', '综艺', '动漫', '动画', '纪录片', '动作片', '爱情片',
+  '喜剧片', '科幻片', '恐怖片', '剧情片', '战争片', '悬疑', '惊悚', '预告片', '演唱会',
+  '国产剧', '香港剧', '欧美剧', '韩剧', '日本剧', '台湾剧', '海外剧', '大陆综艺', '日韩综艺',
+  '港台综艺', '欧美综艺', '国产动漫', '日本动漫', '欧美动漫', '海外动漫', '短剧', '体育',
+  '篮球', '足球', '网球', '斯诺克', 'lpl', '民国', '穿越', '都市', '仙侠', '烧脑', '言情', '总裁'
+];
+
+// 源名称兜底优先级：成人 > 影视
+const SOURCE_GROUP_CLASSIFY_ORDER: SourceGroupKind[] = ['adult', 'movie'];
 
 let sourceGroupSeed = 0;
 const createSourceGroupId = () => `grp_${Date.now().toString(36)}_${(sourceGroupSeed++).toString(36)}`;
@@ -392,7 +405,7 @@ export const applyGroupAssign = (groups: SourceGroup[], groupId: string, apis: s
   });
 };
 
-/** 按源名称/接口关键词判断分组类型，未命中返回 null */
+/** 按源名称/接口关键词兜底判断分组类型，未命中返回 null */
 export const classifySourceByKeywords = (source: Source): SourceGroupKind | null => {
   const text = `${source.name || ''} ${source.api || ''}`.toLowerCase();
   for (const kind of SOURCE_GROUP_CLASSIFY_ORDER) {
@@ -402,19 +415,57 @@ export const classifySourceByKeywords = (source: Source): SourceGroupKind | null
   return null;
 };
 
-/** 批量智能分组：把 scopeApis（缺省为全部 sources）按关键词归入影视/短剧/成人组，未命中关键词的保持未分组 */
+/**
+ * 按源站分类名判断类型：
+ * - 强成人分类（无码专区、麻豆传媒、制服诱惑、三级伦理、美女主播、国产自拍等）每条记 2 分，弱成人分类记 1 分
+ * - 影视分类（电影、连续剧、综艺片、动漫、动作片等）记影视命中数
+ * - 只有成人分类占比或权重明显占优时才判为成人，避免影视站里偶发的「伦理片」被误判
+ * - 分类为空或无法区分时，用源名称/接口关键词兜底
+ */
+export const classifySourceByCategories = (categoryNames: string[], source: Source): SourceGroupKind | null => {
+  const names = (categoryNames || []).map(n => (n || '').trim()).filter(Boolean);
+  if (names.length === 0) return classifySourceByKeywords(source);
+
+  let adultWeight = 0;
+  let adultHits = 0;
+  let movieHits = 0;
+  names.forEach(rawName => {
+    const name = rawName.toLowerCase();
+    if (ADULT_STRONG_CATEGORY_KEYWORDS.some(k => name.includes(k.toLowerCase()))) {
+      adultHits++;
+      adultWeight += 2;
+    } else if (ADULT_WEAK_CATEGORY_KEYWORDS.some(k => name.includes(k.toLowerCase()))) {
+      adultHits++;
+      adultWeight += 1;
+    }
+    if (MOVIE_CATEGORY_KEYWORDS.some(k => name.includes(k.toLowerCase()))) movieHits++;
+  });
+
+  const adultRatio = adultHits / names.length;
+  if (
+    (adultWeight >= 4 && adultHits >= 2 && adultWeight >= movieHits) ||
+    (adultHits >= 3 && adultRatio >= 0.25 && adultHits >= movieHits * 0.6) ||
+    (adultRatio >= 0.4 && adultHits >= 2)
+  ) return 'adult';
+  if (movieHits > 0) return 'movie';
+  return classifySourceByKeywords(source);
+};
+
+/** 批量智能分组：按分类关键词把 scopeApis（缺省为全部 sources）归入影视/成人组，未命中的保持未分组 */
 export const applySmartClassification = (
   groups: SourceGroup[],
   sources: Source[],
-  scopeApis?: string[]
+  scopeApis?: string[],
+  categoriesByApi?: Record<string, string[]>
 ): SourceGroup[] => {
   const scope = new Set(scopeApis && scopeApis.length > 0 ? scopeApis : sources.map(s => s.api));
   let next = groups.map(g => ({ ...g, apis: g.apis.filter(a => !scope.has(a)) }));
 
-  const buckets: Record<SourceGroupKind, string[]> = { movie: [], short: [], adult: [] };
+  const buckets: Record<SourceGroupKind, string[]> = { movie: [], adult: [] };
   sources.forEach(s => {
     if (!scope.has(s.api)) return;
-    const kind = classifySourceByKeywords(s);
+    const categories = categoriesByApi?.[s.api];
+    const kind = categories ? classifySourceByCategories(categories, s) : classifySourceByKeywords(s);
     if (kind) buckets[kind].push(s.api);
   });
 
