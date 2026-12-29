@@ -39,6 +39,13 @@ export interface Source {
   isCustom?: boolean;
 }
 
+export interface SourceGroup {
+  id: string;
+  name: string;
+  visible: boolean;
+  apis: string[];
+}
+
 export type ViewState = 'HOME' | 'SEARCH' | 'PLAYER';
 
 export interface HomeViewState {

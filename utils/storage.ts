@@ -1,5 +1,5 @@
 
-import { Movie, Source, SourceSortMode, DoubanProxyMode } from '../types';
+import { Movie, Source, SourceGroup, SourceSortMode, DoubanProxyMode } from '../types';
 
 const HISTORY_KEY = 'streamhub_watch_history';
 const FAVORITES_KEY = 'streamhub_favorites';
@@ -14,6 +14,7 @@ const DOUBAN_PROXY_MODE_KEY = 'streamhub_douban_proxy_mode';
 const FALLBACK_PROXY_KEY = 'streamhub_douban_fallback_proxy';
 const SOURCE_SORT_MODE_KEY = 'streamhub_source_sort_mode';
 const SOURCE_LATENCIES_KEY = 'streamhub_source_latencies';
+const SOURCE_GROUPS_KEY = 'streamhub_source_groups';
 const SKIP_CONFIG_PREFIX = 'streamhub_skip_config_';
 export const PRELOAD_NEXT_ENABLED_KEY = 'streamhub_preload_next_enabled';
 const MAX_HISTORY_ITEMS = 50;
@@ -190,6 +191,7 @@ export const resetSourcesToDefault = (): void => {
   localStorage.removeItem(FALLBACK_PROXY_KEY);
   localStorage.removeItem(SOURCE_SORT_MODE_KEY);
   localStorage.removeItem(SOURCE_LATENCIES_KEY);
+  localStorage.removeItem(SOURCE_GROUPS_KEY);
 };
 
 // --- Acceleration Management ---
@@ -271,6 +273,170 @@ export const getSourceLatencies = (): Record<string, number> => {
 
 export const setSourceLatencies = (latencies: Record<string, number>): void => {
   localStorage.setItem(SOURCE_LATENCIES_KEY, JSON.stringify(latencies));
+};
+
+// --- 源分组管理 ---
+export type SourceGroupKind = 'movie' | 'short' | 'adult';
+
+export const SOURCE_GROUP_KIND_META: { kind: SourceGroupKind; name: string; icon: string; keywords: string[] }[] = [
+  {
+    kind: 'movie',
+    name: '影视',
+    icon: 'movie',
+    keywords: ['影视', '电影', '电视剧', '剧集', '影院', '片库', '动漫', '综艺', '纪录片', '蓝光', '高清', '4k', '8k', 'hdr', '资源', '线路', '采集']
+  },
+  {
+    kind: 'short',
+    name: '短剧',
+    icon: 'smart_display',
+    keywords: ['短剧', '微短剧', '竖屏', '小程序', '爽剧', '逆袭', '霸总', '短剧场']
+  },
+  {
+    kind: 'adult',
+    name: '成人',
+    icon: 'no_adult_content',
+    keywords: ['成人', '福利', '伦理', '写真', '情色', '三级', '里番', '无码', '有码', '麻豆', '蜜桃', '果冻', '天美', '乌鸦', 'swag', '18+', '18禁', '限制级', '未删减']
+  }
+];
+
+// 分类优先级：成人 > 短剧 > 影视，避免「伦理剧」等关键词被误判到影视
+const SOURCE_GROUP_CLASSIFY_ORDER: SourceGroupKind[] = ['adult', 'short', 'movie'];
+
+let sourceGroupSeed = 0;
+const createSourceGroupId = () => `grp_${Date.now().toString(36)}_${(sourceGroupSeed++).toString(36)}`;
+
+const normalizeSourceGroups = (input: any): SourceGroup[] => {
+  if (!Array.isArray(input)) return [];
+  const seenIds = new Set<string>();
+  const groups: SourceGroup[] = [];
+  input.forEach((raw: any) => {
+    if (!raw || typeof raw.name !== 'string' || !raw.name.trim()) return;
+    let id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : createSourceGroupId();
+    while (seenIds.has(id)) id = createSourceGroupId();
+    seenIds.add(id);
+    groups.push({
+      id,
+      name: raw.name.trim(),
+      visible: raw.visible !== false,
+      apis: Array.isArray(raw.apis)
+        ? Array.from(new Set(raw.apis.filter((a: any) => typeof a === 'string' && a)))
+        : []
+    });
+  });
+  return groups;
+};
+
+export const getSourceGroups = (): SourceGroup[] => {
+  try {
+    return normalizeSourceGroups(JSON.parse(localStorage.getItem(SOURCE_GROUPS_KEY) || '[]'));
+  } catch (e) { return []; }
+};
+
+export const updateSourceGroups = (groups: SourceGroup[]): void => {
+  localStorage.setItem(SOURCE_GROUPS_KEY, JSON.stringify(normalizeSourceGroups(groups)));
+};
+
+/** 仅返回隐藏分组内的 API，用于源切换列表过滤 */
+export const getHiddenSourceApis = (groups: SourceGroup[]): Set<string> => {
+  const hidden = new Set<string>();
+  groups.forEach(g => { if (!g.visible) g.apis.forEach(api => hidden.add(api)); });
+  return hidden;
+};
+
+export const getSourceGroupIdOf = (groups: SourceGroup[], api: string): string | null => {
+  const hit = groups.find(g => g.apis.includes(api));
+  return hit ? hit.id : null;
+};
+
+export const addSourceGroup = (groups: SourceGroup[], name: string): SourceGroup[] => {
+  const trimmed = (name || '').trim();
+  if (!trimmed) return groups;
+  return [...groups, { id: createSourceGroupId(), name: trimmed, visible: true, apis: [] }];
+};
+
+export const applyGroupRename = (groups: SourceGroup[], id: string, name: string): SourceGroup[] => {
+  const trimmed = (name || '').trim();
+  if (!trimmed) return groups;
+  return groups.map(g => (g.id === id ? { ...g, name: trimmed } : g));
+};
+
+export const applyGroupDelete = (groups: SourceGroup[], id: string): SourceGroup[] =>
+  groups.filter(g => g.id !== id);
+
+export const applyGroupToggleVisible = (groups: SourceGroup[], id: string): SourceGroup[] =>
+  groups.map(g => (g.id === id ? { ...g, visible: !g.visible } : g));
+
+export const applyGroupMove = (groups: SourceGroup[], id: string, dir: -1 | 1): SourceGroup[] => {
+  const index = groups.findIndex(g => g.id === id);
+  const target = index + dir;
+  if (index < 0 || target < 0 || target >= groups.length) return groups;
+  const next = [...groups];
+  [next[index], next[target]] = [next[target], next[index]];
+  return next;
+};
+
+/** 把一批源归入指定分组；groupId 为空表示移出分组。分组之间互斥，一个源只属于一个组。 */
+export const applyGroupAssign = (groups: SourceGroup[], groupId: string, apis: string[]): SourceGroup[] => {
+  const moving = Array.from(new Set((apis || []).filter(Boolean)));
+  if (moving.length === 0) return groups;
+  const movingSet = new Set(moving);
+  if (!groupId) {
+    return groups.map(g => ({ ...g, apis: g.apis.filter(a => !movingSet.has(a)) }));
+  }
+  return groups.map(g => {
+    if (g.id === groupId) {
+      const added = moving.filter(a => !g.apis.includes(a));
+      return { ...g, apis: [...g.apis, ...added] };
+    }
+    return { ...g, apis: g.apis.filter(a => !movingSet.has(a)) };
+  });
+};
+
+/** 按源名称/接口关键词判断分组类型，未命中返回 null */
+export const classifySourceByKeywords = (source: Source): SourceGroupKind | null => {
+  const text = `${source.name || ''} ${source.api || ''}`.toLowerCase();
+  for (const kind of SOURCE_GROUP_CLASSIFY_ORDER) {
+    const meta = SOURCE_GROUP_KIND_META.find(m => m.kind === kind);
+    if (meta && meta.keywords.some(k => text.includes(k.toLowerCase()))) return kind;
+  }
+  return null;
+};
+
+/** 批量智能分组：把 scopeApis（缺省为全部 sources）按关键词归入影视/短剧/成人组，未命中关键词的保持未分组 */
+export const applySmartClassification = (
+  groups: SourceGroup[],
+  sources: Source[],
+  scopeApis?: string[]
+): SourceGroup[] => {
+  const scope = new Set(scopeApis && scopeApis.length > 0 ? scopeApis : sources.map(s => s.api));
+  let next = groups.map(g => ({ ...g, apis: g.apis.filter(a => !scope.has(a)) }));
+
+  const buckets: Record<SourceGroupKind, string[]> = { movie: [], short: [], adult: [] };
+  sources.forEach(s => {
+    if (!scope.has(s.api)) return;
+    const kind = classifySourceByKeywords(s);
+    if (kind) buckets[kind].push(s.api);
+  });
+
+  SOURCE_GROUP_KIND_META.forEach(meta => {
+    const apis = buckets[meta.kind];
+    if (apis.length === 0) return;
+    const existingIndex = next.findIndex(g => g.name === meta.name);
+    if (existingIndex === -1) {
+      next = [...next, { id: createSourceGroupId(), name: meta.name, visible: true, apis }];
+    } else {
+      const g = next[existingIndex];
+      next[existingIndex] = { ...g, apis: [...g.apis, ...apis.filter(a => !g.apis.includes(a))] };
+    }
+  });
+
+  return next;
+};
+
+/** 清理分组内已不存在的源（删除/导入后调用） */
+export const pruneSourceGroups = (groups: SourceGroup[], validApis: Iterable<string>): SourceGroup[] => {
+  const valid = new Set(validApis);
+  return groups.map(g => ({ ...g, apis: g.apis.filter(a => valid.has(a)) }));
 };
 
 // --- 预开下一集（后台预加载后3集，每集约30秒） ---
@@ -411,6 +577,7 @@ export const exportFullBackup = () => {
         favorites: getFavorites(),
         customSources: getCustomSources(),
         disabledSources: getDisabledSourceApis(),
+        sourceGroups: getSourceGroups(),
         customDoubanTags: {
             movie: getCustomDoubanTags('movie'),
             tv: getCustomDoubanTags('tv')
@@ -442,6 +609,7 @@ export const importFullBackup = (backup: any) => {
         if (backup.favorites) localStorage.setItem(FAVORITES_KEY, JSON.stringify(backup.favorites));
         if (backup.customSources) localStorage.setItem(CUSTOM_SOURCES_KEY, JSON.stringify(backup.customSources));
         if (backup.disabledSources) localStorage.setItem(DISABLED_SOURCES_KEY, JSON.stringify(backup.disabledSources));
+        if (backup.sourceGroups) localStorage.setItem(SOURCE_GROUPS_KEY, JSON.stringify(backup.sourceGroups));
         if (backup.customDoubanTags) localStorage.setItem(CUSTOM_DOUBAN_TAGS_KEY, JSON.stringify(backup.customDoubanTags));
         if (backup.lastSource) localStorage.setItem(LAST_SOURCE_KEY, backup.lastSource);
         if (backup.acceleration) {
