@@ -6,7 +6,7 @@ import Footer from './components/Footer';
 import Home from './views/Home';
 import Search from './views/Search';
 import Player from './views/Player';
-import { ViewState, Source, HomeViewState, SearchViewState, Movie } from './types';
+import { ViewState, Source, SourceGroup, HomeViewState, SearchViewState, Movie } from './types';
 import { fetchSources } from './utils/api';
 import { 
   getCustomSources, 
@@ -17,7 +17,10 @@ import {
   setLastUsedSourceApi,
   getDisabledSourceApis,
   updateDisabledSourceApis,
-  resetSourcesToDefault
+  resetSourcesToDefault,
+  getSourceGroups,
+  updateSourceGroups,
+  getHiddenSourceApis
 } from './utils/storage';
 
 const App: React.FC = () => {
@@ -71,6 +74,12 @@ const App: React.FC = () => {
   const [customSources, setCustomSources] = useState<Source[]>([]);
   const [disabledApis, setDisabledApis] = useState<Set<string>>(new Set());
   const [currentSource, setCurrentSource] = useState<Source>({ name: '加载中...', api: '' });
+  const [sourceGroups, setSourceGroups] = useState<SourceGroup[]>(() => getSourceGroups());
+
+  const handleUpdateSourceGroups = (next: SourceGroup[]) => {
+    setSourceGroups(next);
+    updateSourceGroups(next);
+  };
   
   const [playbackSource, setPlaybackSource] = useState<Source | null>(null);
 
@@ -169,7 +178,9 @@ const App: React.FC = () => {
             isAggregate: shouldAggregate,
             selectedSourceApis: new Set(prev.selectedSourceApis)
         };
-        const currentAvailableApis = sources.map(s => s.api);
+        // 隐藏分组中的源不参与搜索，只取可见分组源
+        const hiddenApis = getHiddenSourceApis(sourceGroups);
+        const currentAvailableApis = sources.filter(s => !hiddenApis.has(s.api)).map(s => s.api);
         
         // 如果开启聚合，默认选中所有可用源
         if (shouldAggregate) {
@@ -242,6 +253,7 @@ const App: React.FC = () => {
   const handleResetSources = () => {
     if (confirm('确定要恢复默认设置吗？所有自定义源和健康检测记录都将被清除。')) {
       resetSourcesToDefault();
+      setSourceGroups([]);
       setDisabledApis(new Set());
       setCustomSources([]);
       initSources();
@@ -268,13 +280,15 @@ const App: React.FC = () => {
           onUpdateCustomSources={handleUpdateCustomSources}
           onUpdateDisabledSources={handleUpdateDisabledSources}
           onResetSources={handleResetSources}
+          sourceGroups={sourceGroups}
+          onUpdateSourceGroups={handleUpdateSourceGroups}
           onSearch={handleSearch} 
           onOpenSearch={() => setSearchDialogOpen(true)}
           savedState={homeViewState} 
           onStateUpdate={updateHomeState} 
         />;
       case 'SEARCH':
-        return <Search setView={handleViewChange} query={searchQuery} onSelectMovie={handleSelectMovie} currentSource={currentSource} sources={sources} onSourceChange={handleSourceChange} savedState={searchViewState} onStateUpdate={updateSearchState} />;
+        return <Search setView={handleViewChange} query={searchQuery} onSelectMovie={handleSelectMovie} currentSource={currentSource} sources={sources} onSourceChange={handleSourceChange} sourceGroups={sourceGroups} onUpdateSourceGroups={handleUpdateSourceGroups} savedState={searchViewState} onStateUpdate={updateSearchState} />;
       case 'PLAYER':
         return <Player setView={handleViewChange} movieId={selectedMovieId} currentSource={playbackSource || currentSource} sources={sources} onSelectMovie={handleSelectMovie} initialMovie={selectedMovie} />;
       default: return null;

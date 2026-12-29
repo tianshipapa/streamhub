@@ -163,6 +163,7 @@ const SearchDialog: React.FC<SearchDialogProps> = ({ open, onClose, onSearch }) 
 
   return (
     <div
+      data-dpad-blocking="true"
       className="fixed inset-0 z-[80] flex items-start justify-center bg-black/40 backdrop-blur-sm px-3 pt-20 sm:pt-28 animate-fadeIn"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
