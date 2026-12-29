@@ -432,10 +432,36 @@ export const fetchSources = async (): Promise<Source[]> => {
   return DEFAULT_SOURCES.map((item: any) => ({ name: item.name, api: item.api }));
 };
 
+const getApiSeparator = (apiUrl: string) => apiUrl.includes('?') ? '&' : '?';
+
+const parseCategories = (content: string, apiUrl: string): Category[] => {
+    if (!content) return [];
+    try {
+        if (content.trim().startsWith('{')) {
+            const data = JSON.parse(content);
+            return (data.class || []).map((c: any) => ({ 
+                id: (c.type_id || c.id || '').toString(), 
+                name: (c.type_name || c.name || '') 
+            })).filter((c: any) => c.id && c.name);
+        }
+        if (content.trim().startsWith('<')) {
+            return parseMacCMSXml(content, getBaseHost(apiUrl)).categories;
+        }
+    } catch (e) { }
+    return [];
+};
+
+/** 仅加载源的分类列表（ac=list），用于智能分组按分类关键词判断源类型 */
+export const fetchSourceCategories = async (apiUrl: string, signal?: AbortSignal): Promise<Category[]> => {
+    const listUrl = `${apiUrl}${getApiSeparator(apiUrl)}ac=list`;
+    const content = await fetchViaProxy(listUrl, signal);
+    return parseCategories(content, apiUrl);
+};
+
 export const fetchVideoList = async (apiUrl: string, typeId: string = '', page: number = 1): Promise<{ videos: Movie[], categories: Category[] }> => {
   try {
     const apiHost = getBaseHost(apiUrl);
-    const separator = apiUrl.includes('?') ? '&' : '?';
+    const separator = getApiSeparator(apiUrl);
     
     const listUrl = `${apiUrl}${separator}ac=list`;
     const detailUrl = `${apiUrl}${separator}ac=detail&pg=${page}${typeId ? `&t=${typeId}` : ''}`;
@@ -449,17 +475,7 @@ export const fetchVideoList = async (apiUrl: string, typeId: string = '', page: 
     let videos: Movie[] = [];
 
     if (listContent) {
-        try {
-            if (listContent.trim().startsWith('{')) {
-                const data = JSON.parse(listContent);
-                categories = (data.class || []).map((c: any) => ({ 
-                    id: (c.type_id || c.id || '').toString(), 
-                    name: (c.type_name || c.name || '') 
-                })).filter((c: any) => c.id && c.name);
-            } else if (listContent.trim().startsWith('<')) {
-                categories = parseMacCMSXml(listContent, apiHost).categories;
-            }
-        } catch (e) { }
+        categories = parseCategories(listContent, apiUrl);
     }
 
     if (detailContent) {
