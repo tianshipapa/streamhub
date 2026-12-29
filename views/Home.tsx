@@ -1,6 +1,6 @@
 
 import React, { useEffect, useState, useLayoutEffect, useRef, useMemo } from 'react';
-import { Movie, HomeProps, Source, SourceSortMode, DoubanProxyMode } from '../types';
+import { Movie, HomeProps, Source, SourceGroup, SourceSortMode, DoubanProxyMode } from '../types';
 import MovieCard from '../components/MovieCard';
 import DoubanModule from './DoubanList'; // Import the new smart module
 import { Icon } from '../components/Icon';
@@ -30,7 +30,19 @@ import {
   getSourceSortMode,
   setSourceSortMode,
   getSourceLatencies,
-  setSourceLatencies
+  setSourceLatencies,
+  getSourceGroups,
+  updateSourceGroups,
+  getHiddenSourceApis,
+  addSourceGroup,
+  applyGroupRename,
+  applyGroupDelete,
+  applyGroupToggleVisible,
+  applyGroupMove,
+  applyGroupAssign,
+  applySmartClassification,
+  pruneSourceGroups,
+  SOURCE_GROUP_KIND_META
 } from '../utils/storage';
 import { resolveDoubanProxy, clearDoubanProxyCache, ProxyResolution } from '../utils/proxy';
 
@@ -69,6 +81,9 @@ const DOUBAN_PROXY_MODE_OPTIONS: { value: DoubanProxyMode; label: string; icon: 
   { value: 'direct', label: '直连', icon: 'http' },
   { value: 'custom', label: '自定义代理', icon: 'link' }
 ];
+
+// 智能分组固定组名，用于回显归类结果
+const SOURCE_GROUP_KIND_NAMES = SOURCE_GROUP_KIND_META.map(m => m.name);
 
 const SortControl: React.FC<{
   value: SourceSortMode;
@@ -154,6 +169,12 @@ const Home: React.FC<ExtendedHomeProps> = ({
   // 源排序与延迟缓存
   const [sourceSort, setSourceSortState] = useState<SourceSortMode>(() => getSourceSortMode());
   const [sourceLatencies, setSourceLatenciesState] = useState<Record<string, number>>(() => getSourceLatencies());
+
+  // 源分组状态
+  const [groups, setGroups] = useState<SourceGroup[]>(() => getSourceGroups());
+  const [newGroupName, setNewGroupName] = useState('');
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+  const [renameInput, setRenameInput] = useState('');
 
   // 加速配置状态
   const [accConfig, setAccConfig] = useState(() => getAccelerationConfig());
@@ -267,6 +288,100 @@ const Home: React.FC<ExtendedHomeProps> = ({
   const changeSourceSort = (mode: SourceSortMode) => {
     setSourceSortState(mode);
     setSourceSortMode(mode);
+  };
+
+  // --- 源分组逻辑 ---
+  const commitGroups = (next: SourceGroup[]) => {
+    setGroups(next);
+    updateSourceGroups(next);
+  };
+
+  // api -> 所属分组（一个源只归属一个分组）
+  const apiGroupMap = useMemo(() => {
+    const map = new Map<string, SourceGroup>();
+    groups.forEach(g => g.apis.forEach(api => { if (!map.has(api)) map.set(api, g); }));
+    return map;
+  }, [groups]);
+
+  const hiddenApis = useMemo(() => getHiddenSourceApis(groups), [groups]);
+
+  // 源切换列表：只展示未被隐藏分组覆盖的源
+  const visibleSortedSources = useMemo(
+    () => sortedSources.filter(s => !hiddenApis.has(s.api)),
+    [sortedSources, hiddenApis]
+  );
+
+  const hiddenSourceCount = useMemo(
+    () => sources.filter(s => hiddenApis.has(s.api)).length,
+    [sources, hiddenApis]
+  );
+
+  // 源列表变化后清掉分组里已经不存在的源（首次加载完成前不清，避免把分组洗空）
+  useEffect(() => {
+    if (allSources.length === 0) return;
+    const pruned = pruneSourceGroups(groups, allSources.map(s => s.api));
+    if (JSON.stringify(pruned) !== JSON.stringify(groups)) commitGroups(pruned);
+  }, [allSources]);
+
+  const handleAddGroup = () => {
+    const name = newGroupName.trim();
+    if (!name) { alert('请先输入分组名称'); return; }
+    if (groups.some(g => g.name === name)) { alert(`分组「${name}」已存在`); return; }
+    commitGroups(addSourceGroup(groups, name));
+    setNewGroupName('');
+  };
+
+  const handleRenameGroup = (id: string) => {
+    const name = renameInput.trim();
+    if (!name) { setRenamingGroupId(null); return; }
+    if (groups.some(g => g.id !== id && g.name === name)) {
+      alert(`分组「${name}」已存在`);
+      return;
+    }
+    commitGroups(applyGroupRename(groups, id, name));
+    setRenamingGroupId(null);
+    setRenameInput('');
+  };
+
+  const handleDeleteGroup = (id: string) => {
+    const group = groups.find(g => g.id === id);
+    if (!group) return;
+    if (!confirm(`删除分组「${group.name}」？\n组内 ${group.apis.length} 个源不会被删除，只解除分组关系。`)) return;
+    commitGroups(applyGroupDelete(groups, id));
+  };
+
+  const handleToggleGroupVisible = (id: string) => commitGroups(applyGroupToggleVisible(groups, id));
+  const handleMoveGroup = (id: string, dir: -1 | 1) => commitGroups(applyGroupMove(groups, id, dir));
+
+  const handleAssignSelectedToGroup = (groupId: string) => {
+    if (selectedApis.size === 0) { alert('请先在下方源列表勾选要归组的源'); return; }
+    const group = groups.find(g => g.id === groupId);
+    commitGroups(applyGroupAssign(groups, groupId, Array.from(selectedApis)));
+    alert(`已把 ${selectedApis.size} 个源归入分组「${group?.name || ''}」`);
+  };
+
+  const handleUnassignSelected = () => {
+    if (selectedApis.size === 0) return;
+    commitGroups(applyGroupAssign(groups, '', Array.from(selectedApis)));
+    alert(`已把 ${selectedApis.size} 个源移出分组`);
+  };
+
+  const handleAssignOneSourceToGroup = (api: string, groupId: string) => {
+    commitGroups(applyGroupAssign(groups, groupId, [api]));
+  };
+
+  // 批量智能分组：按源名称/接口关键词归类到 影视 / 短剧 / 成人
+  const handleSmartGroup = () => {
+    const scope = selectedApis.size > 0 ? Array.from(selectedApis) : allSources.map(s => s.api);
+    const next = applySmartClassification(groups, allSources, scope);
+    commitGroups(next);
+    const summary = SOURCE_GROUP_KIND_NAMES
+      .map(name => {
+        const g = next.find(x => x.name === name);
+        return g ? `${g.name} ${g.apis.length} 个` : `${name} 0 个`;
+      })
+      .join(' / ');
+    alert(`智能分组完成（${selectedApis.size > 0 ? `仅选中 ${selectedApis.size} 个源` : '全部源'}）：${summary}\n未命中关键词的源保持未分组，可在分组行点「归入选中」手动归组。`);
   };
 
   useEffect(() => () => { checkAbortRef.current?.abort(); }, []);
@@ -945,8 +1060,14 @@ const Home: React.FC<ExtendedHomeProps> = ({
                         <SortControl value={sourceSort} onChange={changeSourceSort} />
                     </div>
                 </div>
+                {hiddenSourceCount > 0 && (
+                    <div className="mb-3 flex items-center space-x-1.5 text-[11px] text-gray-400">
+                        <Icon name="visibility_off" className="text-sm" />
+                        <span>{hiddenSourceCount} 个源属于隐藏分组，未显示在此列表；在下方「源分组」点眼睛图标即可恢复显示。</span>
+                    </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {sortedSources.map((s, idx) => {
+                    {visibleSortedSources.map((s, idx) => {
                         const latencyLabel = getLatencyLabel(s.api);
                         return (
                         <button 
@@ -999,6 +1120,78 @@ const Home: React.FC<ExtendedHomeProps> = ({
                     </div>
                 </div>
 
+                {/* 源分组管理 */}
+                <div className="mb-6 rounded-xl border border-gray-100 dark:border-gray-700 overflow-hidden">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-gray-50 dark:bg-slate-900/50 border-b border-gray-100 dark:border-gray-700">
+                        <span className="text-xs font-bold text-gray-500 dark:text-gray-400 flex items-center space-x-1.5">
+                            <Icon name="folder_open" className="text-base text-blue-500" />
+                            <span>源分组（{groups.length}）</span>
+                        </span>
+                        <button onClick={handleSmartGroup} className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-purple-600 text-white text-[11px] font-bold hover:bg-purple-700 transition-colors">
+                            <Icon name="auto_awesome" className="text-sm" />
+                            <span>{selectedApis.size > 0 ? `智能分组选中源（${selectedApis.size}）` : '智能分组全部源'}</span>
+                        </button>
+                    </div>
+                    <div className="px-4 py-3 space-y-2">
+                        <div className="flex space-x-2">
+                            <input
+                                type="text"
+                                value={newGroupName}
+                                onChange={e => setNewGroupName(e.target.value)}
+                                onKeyDown={e => { if (e.key === 'Enter') handleAddGroup(); }}
+                                placeholder="输入分组名称，如 影视 / 短剧 / 成人"
+                                className="flex-1 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                            <button onClick={handleAddGroup} className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold hover:bg-blue-700 transition-colors">新建分组</button>
+                        </div>
+
+                        {groups.length === 0 ? (
+                            <p className="text-[11px] text-gray-400 leading-relaxed">暂无分组。先新建，或直接点右上「智能分组全部源」，按源名称/接口关键词自动归入影视 / 短剧 / 成人组。</p>
+                        ) : (
+                            <div className="space-y-1.5">
+                                {groups.map((g, gi) => (
+                                    <div key={g.id} className={`flex flex-wrap items-center gap-2 px-3 py-2 rounded-lg border ${g.visible ? 'bg-white dark:bg-slate-800 border-gray-200 dark:border-gray-700' : 'bg-gray-50 dark:bg-slate-900/60 border-dashed border-gray-300 dark:border-gray-600'}`}>
+                                        <div className="flex items-center">
+                                            <button onClick={() => handleMoveGroup(g.id, -1)} disabled={gi === 0} className="p-0.5 text-gray-400 hover:text-blue-500 disabled:opacity-30" title="上移"><Icon name="arrow_upward" className="text-sm" /></button>
+                                            <button onClick={() => handleMoveGroup(g.id, 1)} disabled={gi === groups.length - 1} className="p-0.5 text-gray-400 hover:text-blue-500 disabled:opacity-30" title="下移"><Icon name="arrow_downward" className="text-sm" /></button>
+                                        </div>
+                                        <Icon name={g.visible ? 'folder' : 'visibility_off'} className={`text-base ${g.visible ? 'text-blue-500' : 'text-gray-400'}`} />
+                                        {renamingGroupId === g.id ? (
+                                            <input
+                                                autoFocus
+                                                value={renameInput}
+                                                onChange={e => setRenameInput(e.target.value)}
+                                                onBlur={() => handleRenameGroup(g.id)}
+                                                onKeyDown={e => {
+                                                    if (e.key === 'Enter') handleRenameGroup(g.id);
+                                                    if (e.key === 'Escape') { setRenamingGroupId(null); setRenameInput(''); }
+                                                }}
+                                                className="w-28 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-0.5 text-xs outline-none focus:ring-2 focus:ring-blue-500"
+                                            />
+                                        ) : (
+                                            <button onClick={() => { setRenamingGroupId(g.id); setRenameInput(g.name); }} className="text-xs font-bold text-gray-700 dark:text-gray-200 hover:text-blue-500" title="点击重命名">{g.name}</button>
+                                        )}
+                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-gray-100 dark:bg-slate-700 text-gray-500 dark:text-gray-300">{g.apis.length} 个源</span>
+                                        {!g.visible && <span className="text-[10px] font-bold text-amber-500">已隐藏</span>}
+                                        <div className="ml-auto flex items-center gap-1">
+                                            <button onClick={() => handleAssignSelectedToGroup(g.id)} disabled={selectedApis.size === 0} className="px-2 py-1 rounded text-[10px] font-bold bg-blue-50 text-blue-600 hover:bg-blue-100 disabled:opacity-40" title="把下方源列表勾选的源归入本组">归入选中</button>
+                                            <button onClick={() => handleToggleGroupVisible(g.id)} className="p-1 rounded text-gray-400 hover:text-blue-500 hover:bg-blue-50" title={g.visible ? '隐藏该分组（组内源不出现在切换列表）' : '显示该分组'}>
+                                                <Icon name={g.visible ? 'visibility' : 'visibility_off'} className="text-sm" />
+                                            </button>
+                                            <button onClick={() => handleDeleteGroup(g.id)} className="p-1 rounded text-gray-400 hover:text-red-500 hover:bg-red-50" title="删除分组（源不会被删除）">
+                                                <Icon name="delete" className="text-sm" />
+                                            </button>
+                                        </div>
+                                    </div>
+                                ))}
+                                {selectedApis.size > 0 && (
+                                    <button onClick={handleUnassignSelected} className="text-[10px] font-bold text-gray-500 hover:text-red-500 hover:underline">把选中的 {selectedApis.size} 个源移出分组</button>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                </div>
+
                 {/* 操作栏：健康检测与延迟测速合并为一个测速入口 */}
                 <div className="flex flex-wrap gap-3 mb-4">
                     <button 
@@ -1025,6 +1218,18 @@ const Home: React.FC<ExtendedHomeProps> = ({
 
                     {selectedApis.size > 0 && (
                         <>
+                            <div className="flex items-center space-x-1">
+                                <select
+                                    value=""
+                                    onChange={e => { if (e.target.value !== '__smart') { handleAssignSelectedToGroup(e.target.value); } else { handleSmartGroup(); } }}
+                                    className="px-3 py-2 bg-blue-50 text-blue-700 rounded-lg text-xs font-bold outline-none"
+                                    title="批量归组"
+                                >
+                                    <option value="">加入分组…</option>
+                                    <option value="__smart">智能分组（影视/短剧/成人）</option>
+                                    {groups.map(g => <option key={g.id} value={g.id}>{g.name}（{g.apis.length}）</option>)}
+                                </select>
+                            </div>
                             <button onClick={() => handleBatchEnable(true)} className="px-4 py-2 bg-green-100 text-green-700 hover:bg-green-200 rounded-lg text-xs font-bold transition-colors">启用选中</button>
                             <button onClick={() => handleBatchEnable(false)} className="px-4 py-2 bg-gray-100 text-gray-700 hover:bg-gray-200 rounded-lg text-xs font-bold transition-colors">禁用选中</button>
                             <button onClick={handleBatchDelete} className="px-4 py-2 bg-red-100 text-red-700 hover:bg-red-200 rounded-lg text-xs font-bold transition-colors">删除选中</button>
@@ -1107,6 +1312,9 @@ const Home: React.FC<ExtendedHomeProps> = ({
                                         <span className="font-medium truncate dark:text-gray-200" title={s.name}>
                                             {s.name}
                                             {s.isCustom && <span className="ml-2 text-[10px] bg-purple-100 text-purple-600 px-1.5 py-0.5 rounded">自定义</span>}
+                                            {apiGroupMap.get(s.api) && (
+                                                <span className="ml-2 text-[10px] bg-blue-50 text-blue-600 px-1.5 py-0.5 rounded">{apiGroupMap.get(s.api)?.name}</span>
+                                            )}
                                         </span>
                                         <div className="flex items-center space-x-1 text-[10px] text-gray-400 mt-0.5">
                                             <span className="truncate max-w-[200px]" title={s.api}>{s.api}</span>
@@ -1137,6 +1345,15 @@ const Home: React.FC<ExtendedHomeProps> = ({
                                      )}
                                 </div>
                                 <div className="w-1/3 flex justify-end items-center space-x-2">
+                                     <select
+                                        value={apiGroupMap.get(s.api)?.id || ''}
+                                        onChange={e => handleAssignOneSourceToGroup(s.api, e.target.value)}
+                                        className="text-[10px] font-bold bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded px-1 py-1 max-w-[88px]"
+                                        title="手动归组"
+                                     >
+                                        <option value="">未分组</option>
+                                        {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
+                                     </select>
                                      <button 
                                         onClick={() => toggleSourceEnabled(s.api, !isDisabled)}
                                         className={`p-1.5 rounded-lg transition-colors ${isDisabled ? 'text-gray-400 hover:text-green-500 bg-gray-100 hover:bg-green-50' : 'text-green-500 hover:text-gray-400 bg-green-50 hover:bg-gray-100'}`}
@@ -1318,7 +1535,7 @@ const Home: React.FC<ExtendedHomeProps> = ({
                              </div>
 
                              <div className="pt-2">
-                                 <button onClick={onResetSources} className="w-full py-2 border border-red-200 text-red-500 hover:bg-red-50 rounded-lg text-xs font-bold transition-colors">重置所有设置 (危险)</button>
+                                 <button onClick={() => { onResetSources(); commitGroups([]); }} className="w-full py-2 border border-red-200 text-red-500 hover:bg-red-50 rounded-lg text-xs font-bold transition-colors">重置所有设置 (危险)</button>
                              </div>
                          </div>
                     </div>
