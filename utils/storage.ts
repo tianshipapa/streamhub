@@ -1,5 +1,6 @@
 
 import { Movie, Source, SourceGroup, SourceSortMode, DoubanProxyMode } from '../types';
+import { saveBackupFile } from './backupIO';
 
 const HISTORY_KEY = 'streamhub_watch_history';
 const FAVORITES_KEY = 'streamhub_favorites';
@@ -555,16 +556,15 @@ const getFormattedTimestamp = () => {
     return `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
 };
 
-export const exportSourcesData = () => {
+export const buildSourcesBackupJson = (): string => {
     const custom = getCustomSources();
     const data = custom.map(s => ({ name: s.name, url: s.api }));
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${getFormattedTimestamp()}备份源.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    return JSON.stringify(data, null, 2);
+};
+
+export const exportSourcesData = async () => {
+    const content = buildSourcesBackupJson();
+    return saveBackupFile(`${getFormattedTimestamp()}备份源.json`, content);
 };
 
 export const importSourcesData = (jsonData: any): Source[] => {
@@ -612,7 +612,7 @@ export const importSourcesData = (jsonData: any): Source[] => {
     return updated;
 };
 
-export const exportFullBackup = () => {
+export const buildFullBackupJson = (): string => {
     const keys = Object.keys(localStorage);
     const skipConfigs: Record<string, any> = {};
     keys.forEach(k => {
@@ -644,13 +644,12 @@ export const exportFullBackup = () => {
         lastSource: getLastUsedSourceApi(),
         version: '1.4'
     };
-    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${getFormattedTimestamp()}一键备份源.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    return JSON.stringify(backup, null, 2);
+};
+
+export const exportFullBackup = async () => {
+    const content = buildFullBackupJson();
+    return saveBackupFile(`${getFormattedTimestamp()}一键备份源.json`, content);
 };
 
 export const importFullBackup = (backup: any) => {

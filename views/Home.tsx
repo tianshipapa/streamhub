@@ -17,6 +17,8 @@ import {
   importSourcesData,
   exportFullBackup,
   importFullBackup,
+  buildSourcesBackupJson,
+  buildFullBackupJson,
   getDisabledSourceApis,
   getAccelerationConfig,
   setAccelerationConfig,
@@ -44,6 +46,7 @@ import {
 } from '../utils/storage';
 import { resolveDoubanProxy, clearDoubanProxyCache, ProxyResolution } from '../utils/proxy';
 import { useGlobalDpad, useFocusPersistence, focusByKey, focusBySelector } from '../utils/focusNavigation';
+import { readFileAsText, parseBackupText, copyTextToClipboard, readTextFromClipboard } from '../utils/backupIO';
 
 const REMOTE_SOURCE_PRESETS = [
     { name: '在线源', url: 'https://a.wokaotianshi.eu.org/jgcj/zcying.json' },
@@ -206,6 +209,12 @@ const Home: React.FC<ExtendedHomeProps> = ({
   const [remoteBackupUrl, setRemoteBackupUrl] = useState('');
   const [isImporting, setIsImporting] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  // 安卓端导入/导出兜底弹窗状态
+  const [backupModalText, setBackupModalText] = useState('');
+  const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [importKind, setImportKind] = useState<'sources' | 'full' | null>(null);
+  const [importText, setImportText] = useState('');
+  const [backupNotice, setBackupNotice] = useState('');
 
   // 焦点控制引用
   const browseModeBtnRef = useRef<HTMLButtonElement>(null);
@@ -886,73 +895,167 @@ const Home: React.FC<ExtendedHomeProps> = ({
     } catch (err) {}
   };
 
-  const handleSourceUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // 统一消息提示：安卓 WebView 下 alert 偶发不显示，追加页面内提示条兜底
+  const showBackupMessage = (msg: string) => {
+      setBackupNotice(msg);
+      setTimeout(() => setBackupNotice(prev => prev === msg ? '' : prev), 6000);
+  };
+
+  const handleExportResult = (outcome: any, text: string) => {
+      const status = outcome?.status;
+      if (status === 'copied' || status === 'manual') {
+          setBackupModalText(text);
+          setBackupModalOpen(true);
+          showBackupMessage(outcome?.message || '备份文本已生成，请复制保存');
+          return;
+      }
+      const msg = outcome?.message || '导出成功';
+      alert(msg);
+      showBackupMessage(msg);
+  };
+
+  const handleExportSources = async () => {
+      try {
+          const outcome = await exportSourcesData();
+          handleExportResult(outcome, buildSourcesBackupJson());
+      } catch (err) {
+          setBackupModalText(buildSourcesBackupJson());
+          setBackupModalOpen(true);
+          showBackupMessage('自动导出失败，已展示备份文本，请手动复制保存');
+      }
+  };
+
+  const handleExportFullBackup = async () => {
+      try {
+          const outcome = await exportFullBackup();
+          handleExportResult(outcome, buildFullBackupJson());
+      } catch (err) {
+          setBackupModalText(buildFullBackupJson());
+          setBackupModalOpen(true);
+          showBackupMessage('自动备份失败，已展示备份文本，请手动复制保存');
+      }
+  };
+
+  const applySourcesJson = (json: any) => {
+      const updated = importSourcesData(json);
+      const msg = `源列表导入成功（当前自定义源 ${updated.length} 个）`;
+      alert(msg);
+      showBackupMessage(msg);
+      window.location.reload();
+  };
+
+  const applyFullJson = (json: any) => {
+      const success = importFullBackup(json);
+      if (success) {
+          alert('全量数据还原成功，即将刷新页面');
+          window.location.reload();
+      } else {
+          alert('还原失败：数据结构不正确');
+          showBackupMessage('还原失败：数据结构不正确');
+      }
+  };
+
+  const handleSourceUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (event) => {
-          try {
-              const json = JSON.parse(event.target?.result as string);
-              importSourcesData(json);
-              alert('源列表导入成功');
-              window.location.reload();
-          } catch (err) { alert('导入失败：无效的 JSON 文件'); }
-      };
-      reader.readAsText(file);
+      e.target.value = '';
+      if (!file) {
+          showBackupMessage('未读取到文件，安卓端请改用「粘贴文本导入」');
+          return;
+      }
+      try {
+          const text = await readFileAsText(file);
+          applySourcesJson(parseBackupText(text));
+      } catch (err) {
+          alert('导入失败：文件无法读取或不是有效 JSON，请改用「粘贴文本导入」');
+          showBackupMessage('文件读取失败，请改用「粘贴文本导入」');
+      }
+  };
+
+  const fetchRemoteJson = async (url: string): Promise<any> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30000);
+      try {
+          const text = await fetchViaProxy(url.trim(), controller.signal);
+          return parseBackupText(text);
+      } finally {
+          clearTimeout(timer);
+      }
   };
 
   const handleRemoteSourceImport = async () => {
     if (!remoteSourceUrl.trim()) return;
     setIsImporting(true);
     try {
-        const text = await fetchViaProxy(remoteSourceUrl.trim());
-        const json = JSON.parse(text);
-        importSourcesData(json);
-        alert('远程源同步成功');
-        window.location.reload();
+        applySourcesJson(await fetchRemoteJson(remoteSourceUrl));
     } catch (err) {
-        alert('远程导入失败：请检查链接有效性或 JSON 格式');
+        alert('远程导入失败：请检查链接有效性或 JSON 格式，也可把内容粘贴到「粘贴文本导入」');
+        showBackupMessage('远程导入失败，可改用粘贴文本导入');
     } finally {
         setIsImporting(false);
     }
   };
 
-  const handleBackupUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleBackupUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (event) => {
-          try {
-              const json = JSON.parse(event.target?.result as string);
-              const success = importFullBackup(json);
-              if (success) {
-                  alert('全量数据还原成功，即将刷新页面');
-                  window.location.reload();
-              } else { alert('还原失败：数据结构不正确'); }
-          } catch (err) { alert('还原失败：无效的 JSON 文件'); }
-      };
-      reader.readAsText(file);
+      e.target.value = '';
+      if (!file) {
+          showBackupMessage('未读取到文件，安卓端请改用「粘贴文本导入」');
+          return;
+      }
+      try {
+          const text = await readFileAsText(file);
+          applyFullJson(parseBackupText(text));
+      } catch (err) {
+          alert('还原失败：文件无法读取或不是有效 JSON，请改用「粘贴文本导入」');
+          showBackupMessage('文件读取失败，请改用「粘贴文本导入」');
+      }
   };
 
   const handleRemoteBackupImport = async () => {
     if (!remoteBackupUrl.trim()) return;
     setIsImporting(true);
     try {
-        const text = await fetchViaProxy(remoteBackupUrl.trim());
-        const json = JSON.parse(text);
-        const success = importFullBackup(json);
-        if (success) {
-            alert('全量远程数据同步成功，即将刷新页面');
-            window.location.reload();
-        } else {
-            alert('数据校验失败：非法的备份文件格式');
-        }
+        applyFullJson(await fetchRemoteJson(remoteBackupUrl));
     } catch (err) {
-        alert('远程备份同步失败：请检查链接有效性');
+        alert('远程备份同步失败：请检查链接有效性或 JSON 格式，也可把内容粘贴到「粘贴文本导入」');
+        showBackupMessage('远程备份同步失败，可改用粘贴文本导入');
     } finally {
         setIsImporting(false);
     }
   };
+
+  // 粘贴文本导入（安卓端无需文件选择器/下载权限）
+  const handlePasteImport = () => {
+      if (!importKind) return;
+      try {
+          const json = parseBackupText(importText);
+          if (!json) { alert('请先粘贴备份 JSON 内容'); return; }
+          setImportKind(null);
+          setImportText('');
+          if (importKind === 'sources') applySourcesJson(json);
+          else applyFullJson(json);
+      } catch (err) {
+          alert('导入失败：粘贴内容不是有效的 JSON');
+          showBackupMessage('粘贴内容不是有效的 JSON');
+      }
+  };
+
+  const handleReadImportClipboard = async () => {
+      const text = await readTextFromClipboard();
+      if (text) setImportText(text);
+      else alert('无法自动读取剪贴板，请长按输入框手动粘贴');
+  };
+
+  const handleCopyBackupModalText = async () => {
+      const ok = await copyTextToClipboard(backupModalText);
+      showBackupMessage(ok ? '备份文本已复制，可粘贴到备忘录/网盘保存' : '复制失败，请长按文本框手动全选复制');
+  };
+
+  // 弹窗打开时把焦点移入弹窗，确保电视/键盘可操作且返回键可关闭
+  useEffect(() => {
+      if (backupModalOpen) requestAnimationFrame(() => focusByKey('backup:copyText'));
+      else if (importKind) requestAnimationFrame(() => focusByKey('backup:pasteImportText'));
+  }, [backupModalOpen, importKind]);
 
   const handleClearFavs = () => {
     if (confirmClearFav) {
@@ -1178,6 +1281,13 @@ const Home: React.FC<ExtendedHomeProps> = ({
         </div>
       ) : mode === 'SETTINGS' ? (
         <section className="animate-fadeIn max-w-4xl mx-auto space-y-8 pb-10">
+            {backupNotice && (
+                <div className="flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800/50 text-xs font-bold text-blue-700 dark:text-blue-300">
+                    <Icon name="info" className="text-base" />
+                    <span>{backupNotice}</span>
+                    <button onClick={() => setBackupNotice('')} className="ml-auto hover:underline">关闭</button>
+                </div>
+            )}
             {/* 核心源切换 */}
             <div className="bg-white dark:bg-slate-800 rounded-2xl p-6 border border-gray-200 dark:border-gray-700 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-3 mb-6 border-b border-gray-100 dark:border-gray-700 pb-4">
@@ -1681,11 +1791,14 @@ const Home: React.FC<ExtendedHomeProps> = ({
                          <div className="space-y-4">
                              <h4 className="text-sm font-bold text-gray-600 dark:text-gray-300">源列表维护</h4>
                              <div className="flex space-x-2">
-                                 <button onClick={exportSourcesData} className="flex-1 py-2 border border-gray-200 dark:border-gray-600 rounded-lg text-xs hover:bg-gray-50 dark:hover:bg-slate-700 font-bold flex items-center justify-center space-x-1"><Icon name="file_download" /><span>导出源文件</span></button>
-                                 <button onClick={() => sourceFileRef.current?.click()} className="flex-1 py-2 bg-blue-50 text-blue-600 rounded-lg text-xs font-bold hover:bg-blue-100 flex items-center justify-center space-x-1"><Icon name="file_upload" /><span>导入源文件</span></button>
-                                 <input type="file" ref={sourceFileRef} onChange={handleSourceUpload} className="hidden" accept=".json,.txt" />
+                                 <button data-focus-key="backup:exportSources" onClick={handleExportSources} className="flex-1 py-2 border border-gray-200 dark:border-gray-600 rounded-lg text-xs hover:bg-gray-50 dark:hover:bg-slate-700 font-bold flex items-center justify-center space-x-1"><Icon name="file_download" /><span>导出源文件</span></button>
+                                 <button data-focus-key="backup:importSources" onClick={() => sourceFileRef.current?.click()} className="flex-1 py-2 bg-blue-50 text-blue-600 rounded-lg text-xs font-bold hover:bg-blue-100 flex items-center justify-center space-x-1"><Icon name="file_upload" /><span>导入源文件</span></button>
+                                 <input type="file" ref={sourceFileRef} onChange={handleSourceUpload} className="hidden" accept=".json,.txt,application/json,text/plain" />
+
                              </div>
                              
+                             <button data-focus-key="backup:pasteSources" onClick={() => { setImportKind('sources'); setImportText(''); }} className="w-full py-1.5 rounded-lg bg-blue-50/70 text-blue-600 text-[11px] font-bold hover:bg-blue-100 flex items-center justify-center space-x-1"><Icon name="content_paste" className="text-sm" /><span>粘贴文本导入源文件（安卓推荐）</span></button>
+
                              <div className="bg-gray-50 dark:bg-slate-900/50 p-3 rounded-xl space-y-3">
                                  <label className="text-xs font-bold text-gray-500">远程源订阅</label>
                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-2">
@@ -1712,10 +1825,12 @@ const Home: React.FC<ExtendedHomeProps> = ({
                          <div className="space-y-4">
                              <h4 className="text-sm font-bold text-gray-600 dark:text-gray-300">全站数据备份</h4>
                              <div className="flex space-x-2">
-                                 <button onClick={exportFullBackup} className="flex-1 py-2 border border-gray-200 dark:border-gray-600 rounded-lg text-xs hover:bg-gray-50 dark:hover:bg-slate-700 font-bold flex items-center justify-center space-x-1"><Icon name="archive" /><span>一键备份</span></button>
-                                 <button onClick={() => backupFileRef.current?.click()} className="flex-1 py-2 bg-green-50 text-green-600 rounded-lg text-xs font-bold hover:bg-green-100 flex items-center justify-center space-x-1"><Icon name="unarchive" /><span>一键还原</span></button>
-                                 <input type="file" ref={backupFileRef} onChange={handleBackupUpload} className="hidden" accept=".json" />
+                                 <button data-focus-key="backup:exportFull" onClick={handleExportFullBackup} className="flex-1 py-2 border border-gray-200 dark:border-gray-600 rounded-lg text-xs hover:bg-gray-50 dark:hover:bg-slate-700 font-bold flex items-center justify-center space-x-1"><Icon name="archive" /><span>一键备份</span></button>
+                                 <button data-focus-key="backup:importFull" onClick={() => backupFileRef.current?.click()} className="flex-1 py-2 bg-green-50 text-green-600 rounded-lg text-xs font-bold hover:bg-green-100 flex items-center justify-center space-x-1"><Icon name="unarchive" /><span>一键还原</span></button>
+                                 <input type="file" ref={backupFileRef} onChange={handleBackupUpload} className="hidden" accept=".json,application/json" />
                              </div>
+
+                             <button data-focus-key="backup:pasteFull" onClick={() => { setImportKind('full'); setImportText(''); }} className="w-full py-1.5 rounded-lg bg-green-50/70 text-green-600 text-[11px] font-bold hover:bg-green-100 flex items-center justify-center space-x-1"><Icon name="content_paste" className="text-sm" /><span>粘贴文本还原全站数据（安卓推荐）</span></button>
 
                              <div className="bg-gray-50 dark:bg-slate-900/50 p-3 rounded-xl space-y-3">
                                  <label className="text-xs font-bold text-gray-500">远程备份恢复</label>
@@ -1824,6 +1939,71 @@ const Home: React.FC<ExtendedHomeProps> = ({
               <button type="submit" className="flex-1 px-4 py-3 rounded-xl text-sm font-bold bg-blue-600 text-white shadow-lg">确认添加</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* 安卓备份文本弹窗：下载/分享不可用时手动复制保存 */}
+      {backupModalOpen && (
+        <div
+          data-dpad-blocking="true"
+          className="fixed inset-0 z-[110] flex items-center justify-center px-4"
+          onKeyDown={e => {
+            if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'GoBack' || e.keyCode === 461 || e.keyCode === 10009) {
+              e.stopPropagation();
+              setBackupModalOpen(false);
+              requestAnimationFrame(() => focusByKey('backup:exportFull'));
+            }
+          }}
+        >
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setBackupModalOpen(false)}></div>
+          <div className="relative bg-white dark:bg-slate-800 rounded-3xl p-6 w-full max-w-xl shadow-2xl border border-gray-200 dark:border-gray-700 space-y-4">
+            <h3 className="text-lg font-bold dark:text-white flex items-center gap-2"><Icon name="archive" className="text-purple-500" />备份文本（手动保存）</h3>
+            <p className="text-xs text-gray-500 dark:text-gray-400">安卓端若未自动生成文件，请复制下面内容粘贴到备忘录、微信或网盘保存；还原时使用「粘贴文本导入」。</p>
+            <textarea
+              readOnly
+              value={backupModalText}
+              onFocus={e => e.currentTarget.select()}
+              className="w-full h-56 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded-xl p-3 text-[11px] font-mono outline-none"
+            />
+            <div className="flex gap-3">
+              <button data-focus-key="backup:copyText" onClick={handleCopyBackupModalText} className="flex-1 py-2.5 rounded-xl text-sm font-bold bg-blue-600 text-white">复制备份文本</button>
+              <button data-focus-key="backup:closeExportModal" onClick={() => { setBackupModalOpen(false); requestAnimationFrame(() => focusByKey('backup:exportFull')); }} className="flex-1 py-2.5 rounded-xl text-sm font-bold text-gray-500 hover:bg-gray-100">关闭</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 安卓粘贴文本导入弹窗：不依赖系统文件选择器 */}
+      {importKind && (
+        <div
+          data-dpad-blocking="true"
+          className="fixed inset-0 z-[110] flex items-center justify-center px-4"
+          onKeyDown={e => {
+            if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'GoBack' || e.keyCode === 461 || e.keyCode === 10009) {
+              e.stopPropagation();
+              setImportKind(null);
+              requestAnimationFrame(() => focusByKey(importKind === 'sources' ? 'backup:pasteSources' : 'backup:pasteFull'));
+            }
+          }}
+        >
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setImportKind(null)}></div>
+          <div className="relative bg-white dark:bg-slate-800 rounded-3xl p-6 w-full max-w-xl shadow-2xl border border-gray-200 dark:border-gray-700 space-y-4">
+            <h3 className="text-lg font-bold dark:text-white flex items-center gap-2"><Icon name="content_paste" className="text-green-500" />{importKind === 'sources' ? '粘贴文本导入源文件' : '粘贴文本还原全站数据'}</h3>
+            <p className="text-xs text-gray-500 dark:text-gray-400">把备份 JSON 内容粘贴到下方（支持从文件/聊天记录复制），或点「读取剪贴板」自动填入。</p>
+            <textarea
+              autoFocus
+              data-focus-key="backup:pasteImportText"
+              value={importText}
+              onChange={e => setImportText(e.target.value)}
+              placeholder='粘贴 JSON 内容，例如 [{ "name": "自定义源", "url": "https://..." }]'
+              className="w-full h-56 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded-xl p-3 text-[11px] font-mono outline-none focus:ring-2 focus:ring-green-500"
+            />
+            <div className="flex flex-wrap gap-3">
+              <button data-focus-key="backup:readClipboard" onClick={handleReadImportClipboard} className="px-4 py-2.5 rounded-xl text-xs font-bold bg-gray-100 dark:bg-slate-700 text-gray-600 dark:text-gray-300">读取剪贴板</button>
+              <button data-focus-key="backup:confirmPaste" onClick={handlePasteImport} className="flex-1 py-2.5 rounded-xl text-sm font-bold bg-green-600 text-white">确认导入</button>
+              <button data-focus-key="backup:closeImportModal" onClick={() => setImportKind(null)} className="px-4 py-2.5 rounded-xl text-xs font-bold text-gray-500 hover:bg-gray-100">取消</button>
+            </div>
+          </div>
         </div>
       )}
     </main>
