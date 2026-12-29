@@ -296,7 +296,7 @@ const DownloadModal: React.FC<DownloadModalProps> = ({ open, onClose }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center px-4 sm:px-8" role="dialog" aria-modal="true" aria-label="下载 StreamHub">
+    <div className="fixed inset-0 z-[200] flex items-center justify-center px-4 sm:px-8" role="dialog" aria-modal="true" data-dpad-blocking="true" aria-label="下载 StreamHub">
       <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" onClick={cancelDownload} />
       <div
         ref={modalRef}

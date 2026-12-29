@@ -99,6 +99,8 @@ export interface SearchProps {
   sources: Source[];
   onSourceChange: (source: Source) => void;
   onSelectMovie: (movie: Movie) => void;
+  sourceGroups: SourceGroup[];
+  onUpdateSourceGroups: (groups: SourceGroup[]) => void;
   savedState: SearchViewState;
   onStateUpdate: (updates: Partial<SearchViewState>) => void;
 }
@@ -114,6 +116,8 @@ export interface HomeProps {
   onUpdateCustomSources: (newCustomSources: Source[]) => void;
   onUpdateDisabledSources: (disabledApis: string[]) => void; // 新增：管理禁用的内置源
   onResetSources: () => void; // 新增：重置源站
+  sourceGroups: SourceGroup[]; // 源分组（含显示/隐藏状态）
+  onUpdateSourceGroups: (groups: SourceGroup[]) => void;
   onSearch: (query: string, autoAggregate?: boolean) => void; 
   onOpenSearch: () => void;
   savedState: HomeViewState;

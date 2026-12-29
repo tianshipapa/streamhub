@@ -3,8 +3,9 @@ import React, { useEffect, useLayoutEffect, useRef, useState, useMemo } from 're
 import { Movie, SearchProps } from '../types';
 import MovieCard from '../components/MovieCard';
 import { searchVideos } from '../utils/api';
-import { addToHistory } from '../utils/storage';
+import { addToHistory, getHiddenSourceApis } from '../utils/storage';
 import { Icon } from '../components/Icon';
+import { useGlobalDpad, useFocusPersistence } from '../utils/focusNavigation';
 
 const Search: React.FC<SearchProps> = ({ 
     setView, 
@@ -13,6 +14,7 @@ const Search: React.FC<SearchProps> = ({
     currentSource, 
     sources, 
     onSourceChange,
+    sourceGroups,
     savedState,
     onStateUpdate
 }) => {
@@ -25,6 +27,29 @@ const Search: React.FC<SearchProps> = ({
   const [showYearMenu, setShowYearMenu] = useState(false);
   // 聚合搜索进度（已完成的源 / 总源数），用于边搜索边提示
   const [searchProgress, setSearchProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
+  // 电视/键盘方向键导航 + 焦点防丢失（页面级二维导航，可自由到页头/页脚）
+  useGlobalDpad(true);
+  useFocusPersistence('[data-focus-default="search"]');
+
+  // 搜索分组勾选状态：all=全部可见源，groups=勾选的可见分组，custom=手动单选源
+  const [groupMode, setGroupMode] = useState<'all' | 'groups' | 'custom'>('all');
+  const [checkedGroupIds, setCheckedGroupIds] = useState<string[]>([]);
+
+  const hiddenApis = useMemo(() => getHiddenSourceApis(sourceGroups), [sourceGroups]);
+  const visibleGroups = useMemo(() => sourceGroups.filter(g => g.visible), [sourceGroups]);
+  const hiddenGroupCount = useMemo(() => sourceGroups.length - visibleGroups.length, [sourceGroups, visibleGroups]);
+  // 可见源：过滤掉隐藏分组里的源，保证「全部」及分组搜索只在可见分组源中展开
+  const availableSearchSources = useMemo(
+    () => sources.filter(s => !hiddenApis.has(s.api)),
+    [sources, hiddenApis]
+  );
+  const allVisibleApis = useMemo(
+    () => new Set(availableSearchSources.map(s => s.api)),
+    [availableSearchSources]
+  );
+  const groupApiSets = useMemo(() => new Map(
+    visibleGroups.map(g => [g.id, new Set(g.apis.filter(api => allVisibleApis.has(api)))])
+  ), [visibleGroups, allVisibleApis]);
 
   // 恢复滚动位置
   useLayoutEffect(() => {
@@ -37,8 +62,8 @@ const Search: React.FC<SearchProps> = ({
 
   // 计算是否全选
   const isAllSelected = useMemo(() => {
-      return sources.length > 0 && sources.every(s => savedState.selectedSourceApis.has(s.api));
-  }, [sources, savedState.selectedSourceApis]);
+      return availableSearchSources.length > 0 && availableSearchSources.every(s => savedState.selectedSourceApis.has(s.api));
+  }, [availableSearchSources, savedState.selectedSourceApis]);
 
   // 搜索主逻辑（增量聚合：每个源返回后立即合并并显示）
   useEffect(() => {
@@ -57,7 +82,7 @@ const Search: React.FC<SearchProps> = ({
         ? Array.from(savedState.selectedSourceApis)
         : [currentSource.api];
 
-      const targetSources = sources.filter(s => targetApis.includes(s.api));
+      const targetSources = sources.filter(s => !hiddenApis.has(s.api) && targetApis.includes(s.api));
 
       setSearchProgress({ done: 0, total: targetSources.length });
       onStateUpdate({ loading: true, query: query, results: [], hasSearched: false });
@@ -148,6 +173,46 @@ const Search: React.FC<SearchProps> = ({
     };
   }, [query, currentSource.api, savedState.isAggregate, savedState.selectedSourceApis]);
 
+  // 新的搜索关键词发起时，分组勾选回到「全部」
+  useEffect(() => {
+    setGroupMode('all');
+    setCheckedGroupIds([]);
+  }, [query]);
+
+  // 分组变化（新建/删除/隐藏/重新归组）后，同步刷新已勾选分组的搜索范围
+  useEffect(() => {
+    if (groupMode !== 'groups' || checkedGroupIds.length === 0) return;
+    const nextApis = new Set<string>();
+    checkedGroupIds.forEach(id => groupApiSets.get(id)?.forEach(api => nextApis.add(api)));
+    onStateUpdate({ isAggregate: true, selectedSourceApis: nextApis, hasSearched: false, results: [], loading: false });
+  }, [sourceGroups]);
+
+  const getApisOfCheckedGroups = (ids: string[]) => {
+    const nextApis = new Set<string>();
+    ids.forEach(id => groupApiSets.get(id)?.forEach(api => nextApis.add(api)));
+    return nextApis;
+  };
+
+  // 勾选「全部」：在全部可见分组源中展开搜索
+  const handleSelectAllGroups = () => {
+    setGroupMode('all');
+    setCheckedGroupIds([]);
+    onStateUpdate({ isAggregate: true, selectedSourceApis: new Set(allVisibleApis), hasSearched: false, results: [], loading: false });
+  };
+
+  // 勾选/取消某个可见分组，支持多选并集搜索
+  const handleToggleGroup = (groupId: string) => {
+    const nextChecked = groupMode === 'groups'
+      ? (checkedGroupIds.includes(groupId)
+          ? checkedGroupIds.filter(id => id !== groupId)
+          : [...checkedGroupIds, groupId])
+      : [groupId];
+    if (nextChecked.length === 0) { handleSelectAllGroups(); return; }
+    setGroupMode('groups');
+    setCheckedGroupIds(nextChecked);
+    onStateUpdate({ isAggregate: true, selectedSourceApis: getApisOfCheckedGroups(nextChecked), hasSearched: false, results: [], loading: false });
+  };
+
   // 计算可用的年份列表
   const availableYears = useMemo(() => {
       const years = new Set<string>();
@@ -209,19 +274,23 @@ const Search: React.FC<SearchProps> = ({
         }
     }
     
-    // 更新状态，hasSearched 置为 false 或保持不变由 useEffect 触发搜索更新
+    // 手动改选单个源后，分组勾选转为自定义状态
+    setGroupMode('custom');
+    setCheckedGroupIds([]);
     onStateUpdate({ selectedSourceApis: newSet, hasSearched: false, isAggregate: true });
   };
 
   // 切换全选状态
   const toggleAllSources = () => {
+    setGroupMode('custom');
+    setCheckedGroupIds([]);
     if (isAllSelected) {
         // 已全选 -> 清空选择
         onStateUpdate({ selectedSourceApis: new Set(), hasSearched: false, isAggregate: true });
     } else {
         // 未全选 -> 全选
         onStateUpdate({ 
-            selectedSourceApis: new Set(sources.map(s => s.api)), 
+            selectedSourceApis: new Set(allVisibleApis), 
             hasSearched: false,
             isAggregate: true 
         });
@@ -245,6 +314,7 @@ const Search: React.FC<SearchProps> = ({
             </div>
              <div className="flex items-center space-x-4">
                 <button 
+                    data-focus-key="search:aggregate"
                     onClick={toggleAggregateMode}
                     className={`flex items-center space-x-2 px-6 py-2 rounded-full border transition-all text-xs font-bold shadow-sm ${savedState.isAggregate ? 'bg-blue-600 border-blue-600 text-white shadow-blue-500/20' : 'bg-white dark:bg-slate-800 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300'}`}
                 >
@@ -254,7 +324,45 @@ const Search: React.FC<SearchProps> = ({
              </div>
         </div>
         
-        {/* 筛选与排序工具栏 */}
+        {/* 搜索分组勾选：全部 / 影视 / 成人 / 自定义可见分组 */}
+        <div className="flex flex-wrap items-center gap-2 py-1">
+            <span className="text-xs font-bold text-gray-500 dark:text-gray-400 flex items-center space-x-1">
+                <Icon name="folder_open" className="text-sm text-blue-500" /><span>搜索分组</span>
+            </span>
+            <button
+                data-focus-key="searchgrp:all"
+                data-focus-default="search"
+                onClick={handleSelectAllGroups}
+                className={`flex items-center space-x-1 px-3 py-1.5 rounded-full border text-xs font-bold transition-colors ${groupMode === 'all' ? 'bg-blue-600 border-blue-600 text-white' : 'bg-white dark:bg-slate-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:border-blue-400'}`}
+                title="在全部可见分组源中展开搜索"
+            >
+                <Icon name={groupMode === 'all' ? 'check_box' : 'check_box_outline_blank'} className="text-sm" />
+                <span>全部（{allVisibleApis.size}）</span>
+            </button>
+            {visibleGroups.map(g => {
+                const checked = groupMode === 'groups' && checkedGroupIds.includes(g.id);
+                return (
+                    <button
+                        key={g.id}
+                        data-focus-key={`searchgrp:${g.id}`}
+                        onClick={() => handleToggleGroup(g.id)}
+                        className={`flex items-center space-x-1 px-3 py-1.5 rounded-full border text-xs font-bold transition-colors ${checked ? 'bg-blue-600 border-blue-600 text-white' : 'bg-white dark:bg-slate-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:border-blue-400'}`}
+                        title={`只在「${g.name}」分组的可见源中展开搜索（可多选）`}
+                    >
+                        <Icon name={checked ? 'check_box' : 'check_box_outline_blank'} className="text-sm" />
+                        <span>{g.name}（{groupApiSets.get(g.id)?.size || 0}）</span>
+                    </button>
+                );
+            })}
+            {hiddenGroupCount > 0 && (
+                <span className="text-[11px] text-gray-400 flex items-center space-x-1">
+                    <Icon name="visibility_off" className="text-xs" />
+                    <span>{hiddenGroupCount} 个隐藏分组的源不参与搜索</span>
+                </span>
+            )}
+        </div>
+        
+{/* 筛选与排序工具栏 */}
         {savedState.results.length > 0 && (savedState.hasSearched || savedState.loading) && (
              <div className="flex flex-wrap items-center space-x-6 py-2">
                  {/* 来源筛选 (如果开启了聚合) */}
@@ -269,18 +377,40 @@ const Search: React.FC<SearchProps> = ({
                                 <span>已选中 {savedState.selectedSourceApis.size} 个源</span>
                             </div>
                             <div className="max-h-64 overflow-y-auto custom-scrollbar space-y-1">
-                                {/* 全部 选项 */}
+                                {/* 按分组快速勾选 */}
+                                <div
+                                    onClick={handleSelectAllGroups}
+                                    className={`px-2 py-1.5 rounded cursor-pointer text-xs flex items-center justify-between ${groupMode === 'all' ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700'}`}
+                                >
+                                    <span className="font-bold flex items-center space-x-1"><Icon name="check_box" className={`text-xs ${groupMode === 'all' ? 'opacity-100' : 'opacity-30'}`} /><span>全部（可见分组）</span></span>
+                                    {groupMode === 'all' && <Icon name="check" className="text-xs" />}
+                                </div>
+                                {visibleGroups.map(g => {
+                                    const checked = groupMode === 'groups' && checkedGroupIds.includes(g.id);
+                                    return (
+                                        <div
+                                            key={g.id}
+                                            onClick={() => handleToggleGroup(g.id)}
+                                            className={`px-2 py-1.5 rounded cursor-pointer text-xs flex items-center justify-between ${checked ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700'}`}
+                                        >
+                                            <span className="flex items-center space-x-1"><Icon name={checked ? 'check_box' : 'check_box_outline_blank'} className="text-xs" /><span className="truncate w-40">{g.name}（{groupApiSets.get(g.id)?.size || 0}）</span></span>
+                                            {checked && <Icon name="check" className="text-xs" />}
+                                        </div>
+                                    );
+                                })}
+                                
+                                <div className="h-px bg-gray-700 my-1 mx-1"></div>
+
+                                {/* 全部单个源快捷选项 */}
                                 <div 
                                     onClick={toggleAllSources}
                                     className={`px-2 py-1.5 rounded cursor-pointer text-xs flex items-center justify-between ${isAllSelected ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700'}`}
                                 >
-                                    <span className="font-bold">全部</span>
+                                    <span className="font-bold">全部单个源</span>
                                     {isAllSelected && <Icon name="check" className="text-xs" />}
                                 </div>
-                                
-                                <div className="h-px bg-gray-700 my-1 mx-1"></div>
 
-                                {sources.map(s => (
+                                {availableSearchSources.map(s => (
                                     <div key={s.api} onClick={() => toggleSourceSelection(s.api)} className={`px-2 py-1.5 rounded cursor-pointer text-xs flex items-center justify-between ${savedState.selectedSourceApis.has(s.api) ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700'}`}>
                                         <span className="truncate w-40">{s.name}</span>
                                         {savedState.selectedSourceApis.has(s.api) && <Icon name="check" className="text-xs" />}
@@ -354,7 +484,7 @@ const Search: React.FC<SearchProps> = ({
                 <div className="text-center space-y-2">
                     <p className="text-lg font-bold text-gray-900 dark:text-white">采集引擎工作中...</p>
                     <p className="text-xs text-gray-500 dark:text-gray-400 italic">
-                        正在从 {savedState.isAggregate ? (searchProgress.total || savedState.selectedSourceApis.size || sources.length) : '1'} 个线路采集数据
+                        正在从 {savedState.isAggregate ? (searchProgress.total || savedState.selectedSourceApis.size || availableSearchSources.length) : '1'} 个线路采集数据
                         {searchProgress.total > 0 ? `（已完成 ${searchProgress.done}/${searchProgress.total}）` : ''}，结果将实时显示...
                     </p>
                 </div>

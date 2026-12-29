@@ -75,6 +75,18 @@
       .art-context-menu {
           backdrop-filter: blur(10px);
       }
+      /* 电视/键盘导航：统一高亮当前焦点，避免遥控器看不出选中位置 */
+      :focus {
+        outline: 2px solid #3b82f6;
+        outline-offset: 2px;
+      }
+      :focus:not(:focus-visible) {
+        outline: none;
+      }
+      :focus-visible {
+        outline: 2px solid #3b82f6;
+        outline-offset: 2px;
+      }
       /* Fallback for backdrop-filter on old Android */
       @supports not (backdrop-filter: blur(10px)) {
         .backdrop-blur-md, .backdrop-blur-sm, .backdrop-blur-xl {
