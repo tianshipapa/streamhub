@@ -303,6 +303,8 @@ const App: React.FC = () => {
         onBack={handleBack}
         onSearch={handleSearch}
         onOpenSearch={() => setSearchDialogOpen(true)}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark(prev => !prev)}
       />
       <SearchDialog
         open={searchDialogOpen}
