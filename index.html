@@ -26,8 +26,10 @@
           document.documentElement.classList.remove('dark');
         }
       } catch (e) { console.error(e); } 
-
-      // Polyfill for Tailwind CDN configuration if needed
+    </script>
+    <script src="/js/tailwind.js"></script>
+    <script>
+      // 必须在 tailwind.js 之后设置：先设置会被 CDN 脚本初始化时覆盖，导致 darkMode: 'class' 不生效
       window.tailwind = window.tailwind || {};
       window.tailwind.config = {
         darkMode: 'class',
@@ -52,7 +54,6 @@
         },
       };
     </script>
-    <script src="/js/tailwind.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Noto+Sans+SC:wght@300;400;500;700&display=swap" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons+Round|Material+Icons+Outlined" rel="stylesheet" />
     
