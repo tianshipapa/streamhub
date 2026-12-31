@@ -50,7 +50,7 @@ import { readFileAsText, parseBackupText, copyTextToClipboard, readTextFromClipb
 
 const REMOTE_SOURCE_PRESETS = [
     { name: '在线源', url: 'https://a.wokaotianshi.eu.org/jgcj/zcying.json' },
-    { name: '精简源(代理)', url: 'https://lunatvz.wofuck.dpdns.org/?format=1&source=jingjian&prefix=https://cfkua.wokaotianshi.eu.org/' },
+    { name: '全源', url: 'https://lunatvz.wofuck.dpdns.org/?format=0&source=full' },
     { name: '备用采集源', url: 'https://a.wokaotianshi.eu.org/jgcj/zyvying.json' }
 ];
 
